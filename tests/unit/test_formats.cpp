@@ -319,9 +319,18 @@ TEST(Root, HeaderRejectsATruncatedDocument) {
 
 TEST(Root, HeaderRejectsAnOutOfRangeCost) {
   Bytes root = seal_root(keys(), sample_root());
-  root[5] = VaultKeys::kMaxLogN + 1;
-  EXPECT_EQ(error_of<IntegrityError>([&] { (void)read_root_header(root); }),
-            "the vault root has an invalid scrypt cost");
+  for (const int log_n : {VaultKeys::kMinLogN - 1, VaultKeys::kMaxLogN + 1, 20, 255}) {
+    root[5] = static_cast<std::uint8_t>(log_n);
+    EXPECT_EQ(error_of<IntegrityError>([&] { (void)read_root_header(root); }),
+              "the vault root has an invalid scrypt cost")
+        << log_n;
+  }
+}
+
+TEST(Root, HeaderAcceptsTheDefaultCostAsTheHighest) {
+  Bytes root = seal_root(keys(), sample_root());
+  root[5] = VaultKeys::kDefaultLogN;
+  EXPECT_EQ(read_root_header(root).log_n, 17);
 }
 
 TEST(Root, WrongPassphraseCannotDecrypt) {

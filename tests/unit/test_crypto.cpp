@@ -18,7 +18,7 @@ namespace {
 using testing::error_of;
 using testing::test_keys;
 
-constexpr std::string_view kLogNError = "the scrypt cost log2(N) must be between 10 and 20";
+constexpr std::string_view kLogNError = "the scrypt cost log2(N) must be between 10 and 17";
 
 Bytes sealed_by(const VaultKeys& keys, ByteView plaintext, ByteView aad = {}) {
   Bytes out;

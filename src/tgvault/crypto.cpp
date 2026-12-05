@@ -98,7 +98,8 @@ VaultKeys::VaultKeys(std::string_view passphrase, const Salt& salt, std::uint8_t
     throw VaultError("the passphrase must not be empty");
   }
   if (log_n < kMinLogN || log_n > kMaxLogN) {
-    throw VaultError("the scrypt cost log2(N) must be between 10 and 20");
+    throw VaultError("the scrypt cost log2(N) must be between " + std::to_string(kMinLogN) + " and " +
+                     std::to_string(kMaxLogN));
   }
   const std::uint64_t n = std::uint64_t{1} << log_n;
   const std::uint64_t max_memory = kScryptBlockBytes * kScryptR * (n + kScryptP + 2);

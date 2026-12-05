@@ -59,7 +59,9 @@ class VaultKeys {
  public:
   static constexpr std::uint8_t kDefaultLogN = 17;  ///< 128 MiB and about 0.3 s per derivation.
   static constexpr std::uint8_t kMinLogN = 10;
-  static constexpr std::uint8_t kMaxLogN = 20;  ///< Caps scrypt memory at 1 GiB.
+  /// The cost comes from a root's clear header, so a document pinned in the chat could demand
+  /// any work before the passphrase check fails; it is capped at the default.
+  static constexpr std::uint8_t kMaxLogN = kDefaultLogN;
 
   /// Derives the keys. Throws VaultError for an empty passphrase or a `log_n` out of range.
   VaultKeys(std::string_view passphrase, const Salt& salt, std::uint8_t log_n);
