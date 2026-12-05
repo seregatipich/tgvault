@@ -249,6 +249,23 @@ TEST(TwoWriters, RemovalOfANameRemovedMeanwhileFails) {
   EXPECT_EQ(names_of(open_vault(chat)->state()), (std::vector<std::string>{"keep"}));
 }
 
+TEST(TwoWriters, AFileOverADirectoryStoredMeanwhileFails) {
+  FakeTransport chat;
+  create_vault(chat);
+  const std::unique_ptr<Vault> a = open_vault(chat);
+  const std::unique_ptr<Vault> b = open_vault(chat);
+  Delta nested = empty_delta(*a);
+  nested.files.emplace("d/a/b", FileEntry{"d/a/b", 0, 0, 0644, 0, {}});
+  a->commit(std::move(nested), {}, {});
+  chat.reset_counters();
+  Delta file = empty_delta(*b);
+  file.files.emplace("d/a", FileEntry{"d/a", 0, 0, 0644, 0, {}});
+
+  EXPECT_EQ(error_of<VaultError>([&] { b->commit(std::move(file), {}, {}); }),
+            "'d/a' and 'd/a/b' cannot both be stored: 'd/a' would be a file and a directory");
+  EXPECT_EQ(chat.calls(Call::kReplace), 0U);
+}
+
 TEST(Commit, FailsWhenTheRootIsNoLongerTheLatestPin) {
   FakeTransport chat;
   Files files;

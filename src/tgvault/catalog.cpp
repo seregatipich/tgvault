@@ -1,4 +1,7 @@
 #include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
 
 #include <tgvault/catalog.hpp>
 #include <tgvault/errors.hpp>
@@ -186,6 +189,45 @@ void State::check(const Delta& delta) const {
     }
     if (total != entry->size) {
       throw IntegrityError("the catalog is inconsistent: the chunks of '" + name + "' do not add up to its size");
+    }
+  }
+}
+
+void State::check_names(const Delta& delta) const {
+  // Whether `name` is a file once the delta is applied.
+  const auto is_file = [&](std::string_view name) {
+    const auto change = delta.files.find(name);
+    return change != delta.files.end() ? change->second.has_value() : files_.contains(name);
+  };
+  // A file under `dir` (ending in '/') once the delta is applied.
+  const auto file_under = [&](std::string_view dir) -> std::optional<std::string_view> {
+    for (auto it = delta.files.lower_bound(dir); it != delta.files.end() && it->first.starts_with(dir); ++it) {
+      if (it->second) {
+        return it->first;
+      }
+    }
+    for (auto it = files_.lower_bound(dir); it != files_.end() && it->first.starts_with(dir); ++it) {
+      if (const auto change = delta.files.find(it->first); change == delta.files.end() || change->second) {
+        return it->first;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto conflict = [](std::string_view name, std::string_view other, std::string_view both) {
+    return VaultError("'" + std::string(name) + "' and '" + std::string(other) + "' cannot both be stored: '" +
+                      std::string(both) + "' would be a file and a directory");
+  };
+  for (const auto& [name, entry] : delta.files) {
+    if (!entry) {
+      continue;
+    }
+    for (std::size_t slash = name.find('/'); slash != std::string::npos; slash = name.find('/', slash + 1)) {
+      if (const std::string_view parent = std::string_view(name).substr(0, slash); is_file(parent)) {
+        throw conflict(name, parent, parent);
+      }
+    }
+    if (const std::optional<std::string_view> under = file_under(name + "/")) {
+      throw conflict(name, *under, name);
     }
   }
 }

@@ -429,6 +429,13 @@ PutReport Vault::put(std::vector<PutFile> files, bool replace, TransferProgress&
   if (todo.empty()) {
     return report;
   }
+  Delta names;
+  for (const PutFile& file : todo) {
+    FileEntry entry;
+    entry.name = file.name;
+    names.files.emplace(file.name, std::move(entry));
+  }
+  state_.check_names(names);
   std::vector<Source> sources(todo.size());
   for (std::size_t i = 0; i < todo.size(); ++i) {
     sources[i].file = &todo[i];

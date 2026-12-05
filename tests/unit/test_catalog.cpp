@@ -587,5 +587,78 @@ TEST(State, SnapshotOfAnEmptyStateIsAnEmptyDelta) {
   EXPECT_TRUE(read_back(writer.data()).empty());
 }
 
+// File and directory names.
+
+/// A delta that adds the empty files `added` and removes `removed`.
+Delta names_delta(const std::vector<std::string>& added, const std::vector<std::string>& removed = {}) {
+  Delta delta;
+  for (const std::string& name : added) {
+    FileEntry file;
+    file.name = name;
+    delta.files.emplace(name, std::move(file));
+  }
+  for (const std::string& name : removed) {
+    delta.files.emplace(name, std::nullopt);
+  }
+  return delta;
+}
+
+State state_with(const std::vector<std::string>& names) {
+  State state;
+  state.apply(names_delta(names));
+  return state;
+}
+
+std::string both_message(std::string_view name, std::string_view other, std::string_view both) {
+  return "'" + std::string(name) + "' and '" + std::string(other) + "' cannot both be stored: '" + std::string(both) +
+         "' would be a file and a directory";
+}
+
+TEST(CheckNames, AFileUnderAStoredFileIsRefused) {
+  const State state = state_with({"d/a"});
+  EXPECT_EQ(error_of<VaultError>([&] { state.check_names(names_delta({"d/a/b"})); }),
+            both_message("d/a/b", "d/a", "d/a"));
+}
+
+TEST(CheckNames, AFileUnderADeeperStoredAncestorIsRefused) {
+  const State state = state_with({"d"});
+  EXPECT_EQ(error_of<VaultError>([&] { state.check_names(names_delta({"d/a/b/c"})); }),
+            both_message("d/a/b/c", "d", "d"));
+}
+
+TEST(CheckNames, AFileNamedLikeAStoredDirectoryIsRefused) {
+  const State state = state_with({"d/a/b/c"});
+  EXPECT_EQ(error_of<VaultError>([&] { state.check_names(names_delta({"d/a"})); }),
+            both_message("d/a", "d/a/b/c", "d/a"));
+}
+
+TEST(CheckNames, BothNamesInOneDeltaAreRefused) {
+  EXPECT_EQ(error_of<VaultError>([&] { State().check_names(names_delta({"d/a", "d/a/b"})); }),
+            both_message("d/a", "d/a/b", "d/a"));
+}
+
+TEST(CheckNames, RemovalsInTheDeltaClearTheWay) {
+  EXPECT_NO_THROW(state_with({"d/a"}).check_names(names_delta({"d/a/b"}, {"d/a"})));
+  EXPECT_NO_THROW(state_with({"d/a/b", "d/a/c"}).check_names(names_delta({"d/a"}, {"d/a/b", "d/a/c"})));
+  EXPECT_EQ(error_of<VaultError>([&] { state_with({"d/a/b", "d/a/c"}).check_names(names_delta({"d/a"}, {"d/a/b"})); }),
+            both_message("d/a", "d/a/c", "d/a"));
+}
+
+TEST(CheckNames, NamesThatOnlyShareAPrefixDoNotConflict) {
+  EXPECT_NO_THROW(state_with({"d/a"}).check_names(names_delta({"d/ab", "d/a.txt", "d/a-b/c"})));
+  EXPECT_NO_THROW(state_with({"d/ab/c", "d/a-b/c"}).check_names(names_delta({"d/a"})));
+}
+
+TEST(CheckNames, ReplacingAFileOrRemovingOneIsFine) {
+  const State state = state_with({"d/a", "e/f"});
+  EXPECT_NO_THROW(state.check_names(names_delta({"d/a"}, {"e/f"})));
+}
+
+TEST(CheckNames, ApplyStillLoadsACatalogThatBreaksTheRule) {
+  State state;
+  state.apply(names_delta({"d/a", "d/a/b"}));
+  EXPECT_EQ(state.files().size(), 2U);
+}
+
 }  // namespace
 }  // namespace tgvault

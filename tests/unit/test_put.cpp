@@ -335,6 +335,20 @@ TEST(Conflict, NamesTheFirstConflictAndCountsTheOthers) {
   EXPECT_EQ(bench.vault().state().file("new"), nullptr);
 }
 
+TEST(Conflict, ANameThatWouldBeAFileAndADirectoryUploadsNothing) {
+  Bench bench;
+  bench.put({bench.file("d/a", random_bytes(1'000, 30))});
+  bench.chat().reset_counters();
+  PutFile nested = bench.file("nested", random_bytes(1'000, 31));
+  nested.name = "d/a/b";
+
+  const std::string message = error_of<VaultError>([&] { bench.put({nested}); });
+
+  EXPECT_EQ(message, "'d/a/b' and 'd/a' cannot both be stored: 'd/a' would be a file and a directory");
+  EXPECT_EQ(bench.chat().calls(Call::kSend), 0U);
+  EXPECT_EQ(bench.vault().state().file("d/a/b"), nullptr);
+}
+
 TEST(Conflict, ReplaceStoresTheNewContent) {
   Bench bench;
   bench.put({bench.file("doc", random_bytes(2'000, 18))});

@@ -96,6 +96,12 @@ class State {
   /// or in the delta) and add up to its size.
   void check(const Delta& delta) const;
 
+  /// Throws VaultError when a file that `delta` adds would also be a directory, or would lie
+  /// under a file, once the delta's removals and additions are applied: no file system can hold
+  /// "d/a" and "d/a/b" together. Not part of check(), so that catalogs stored before this rule
+  /// still load.
+  void check_names(const Delta& delta) const;
+
   /// Applies a delta after check(); nothing changes when it throws. A blob whose id is already
   /// indexed keeps its first location.
   void apply(const Delta& delta);

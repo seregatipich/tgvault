@@ -335,6 +335,7 @@ void Vault::commit(Delta delta, const CommitChecks& checks, std::stop_token stop
     delta.rebase(static_cast<std::uint32_t>(state_.packs().size()));
   }
   state_.check(delta);
+  state_.check_names(delta);
 
   RootData next = root_;
   next.generation += 1;
