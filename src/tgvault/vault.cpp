@@ -86,13 +86,19 @@ Root reread_while_stale(Root root, const Read& read, const Stale& stale, std::st
   return root;
 }
 
-VaultError rollback_error(std::uint64_t seen, std::uint64_t pinned, const CatalogCache* cache) {
+/// The error for a pinned root older than generation `seen`; `outcome` says what the command left
+/// done. Deleting the cache would let the next command write over a root that Telegram only
+/// shows late, so the advice puts waiting first.
+VaultError rollback_error(std::uint64_t seen, std::uint64_t pinned, const CatalogCache* cache,
+                          std::string_view outcome) {
   std::string message = "the vault root went back from generation " + std::to_string(seen) + " to " +
                         std::to_string(pinned) +
-                        ": an older copy of it was pinned or written back, or another tgvault process overwrote "
-                        "newer changes; nothing was changed";
+                        ": Telegram may still be showing an older root, or an older copy was pinned or written back, "
+                        "or another tgvault process overwrote newer changes; " +
+                        std::string(outcome) + ". Retry in a minute";
   if (cache != nullptr) {
-    message += ". If the older catalog is what you want, delete " + cache->dir().string() + " and retry";
+    message += "; if the root stays older and that older catalog is what you want, delete " + cache->dir().string() +
+               " and retry";
   }
   return VaultError{message};
 }
@@ -182,7 +188,7 @@ std::unique_ptr<Vault> Vault::open(Transport& transport, std::string_view passph
         },
         [&](const PinnedRoot& root) { return root.data.generation < mark->generation; }, stop);
     if (pinned.data.generation < mark->generation) {
-      throw rollback_error(mark->generation, pinned.data.generation, cache);
+      throw rollback_error(mark->generation, pinned.data.generation, cache, "nothing was changed");
     }
     if (pinned.data.generation == mark->generation && pinned.doc.file_unique_id != mark->file_unique_id) {
       vault->warning_ = "the vault root of generation " + std::to_string(mark->generation) +
@@ -267,7 +273,8 @@ void Vault::refresh(std::stop_token stop) {
     return;
   }
   if (pinned->data.generation < root_.generation) {
-    throw rollback_error(root_.generation, pinned->data.generation, cache_);
+    // Earlier commits of the same command, such as the checkpoints of a put, may be in.
+    throw rollback_error(root_.generation, pinned->data.generation, cache_, "nothing more was committed");
   }
   if (pinned->data.generation == root_.generation) {
     // Two writers committed on top of the same root and the later edit replaced the earlier one.

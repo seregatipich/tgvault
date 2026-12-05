@@ -87,10 +87,18 @@ FakeMessage root_message(const FakeTransport& chat) {
   return std::move(*message);
 }
 
-std::string rollback_message(std::uint64_t seen, std::uint64_t pinned) {
+std::string rollback_message(std::uint64_t seen, std::uint64_t pinned, std::string_view outcome) {
   return "the vault root went back from generation " + std::to_string(seen) + " to " + std::to_string(pinned) +
-         ": an older copy of it was pinned or written back, or another tgvault process overwrote newer changes; "
-         "nothing was changed";
+         ": Telegram may still be showing an older root, or an older copy was pinned or written back, or another "
+         "tgvault process overwrote newer changes; " +
+         std::string(outcome) + ". Retry in a minute";
+}
+
+/// rollback_message() of an open with a cache, which ends with how to go back on purpose.
+std::string open_rollback_message(std::uint64_t seen, std::uint64_t pinned, const CatalogCache& cache) {
+  return rollback_message(seen, pinned, "nothing was changed") +
+         "; if the root stays older and that older catalog is what you want, delete " + cache.dir().string() +
+         " and retry";
 }
 
 /// A vault whose root went through generation 1 (file "a") and generation 2 ("a" and "b"),
@@ -143,7 +151,8 @@ TEST_F(TwoGenerations, CommitOnAnOlderRootThatStaysPinnedIsRefused) {
   write_back_first();
   chat_.reset_counters();
 
-  EXPECT_EQ(error_of<VaultError>([&] { commit_name(*writer_, "c"); }), rollback_message(2, 1));
+  EXPECT_EQ(error_of<VaultError>([&] { commit_name(*writer_, "c"); }),
+            rollback_message(2, 1, "nothing more was committed"));
 
   EXPECT_EQ(chat_.calls(Call::kPinned), kReadsOfAnOlderRoot);
   EXPECT_EQ(chat_.calls(Call::kSend), 0U);
@@ -193,9 +202,7 @@ TEST_F(TwoGenerations, OpenRefusesARootOlderThanTheOneItRead) {
   write_back_first();
   chat_.reset_counters();
 
-  EXPECT_EQ(error_of<VaultError>([&] { open_vault(chat_, &cache_); }),
-            rollback_message(2, 1) + ". If the older catalog is what you want, delete " + cache_.dir().string() +
-                " and retry");
+  EXPECT_EQ(error_of<VaultError>([&] { open_vault(chat_, &cache_); }), open_rollback_message(2, 1, cache_));
   EXPECT_EQ(chat_.calls(Call::kPinned), kReadsOfAnOlderRoot);
 }
 
@@ -205,9 +212,7 @@ TEST_F(TwoGenerations, OpenRefusesARootOlderThanTheOneItCommitted) {
   // The open above marked generation 2; only the commit can have marked generation 3.
   chat_.overwrite(second_.id, second_.data);
 
-  EXPECT_EQ(error_of<VaultError>([&] { open_vault(chat_, &cache_); }),
-            rollback_message(3, 2) + ". If the older catalog is what you want, delete " + cache_.dir().string() +
-                " and retry");
+  EXPECT_EQ(error_of<VaultError>([&] { open_vault(chat_, &cache_); }), open_rollback_message(3, 2, cache_));
 }
 
 TEST_F(TwoGenerations, OpenAcceptsTheOlderRootOnceTheCacheIsDeleted) {
@@ -240,9 +245,7 @@ TEST_F(TwoGenerations, OpenOfANewerRootMovesTheMarkOn) {
   ASSERT_EQ(reopened->warning(), "");
   chat_.overwrite(second_.id, second_.data);
 
-  EXPECT_EQ(error_of<VaultError>([&] { open_vault(chat_, &cache_); }),
-            rollback_message(3, 2) + ". If the older catalog is what you want, delete " + cache_.dir().string() +
-                " and retry");
+  EXPECT_EQ(error_of<VaultError>([&] { open_vault(chat_, &cache_); }), open_rollback_message(3, 2, cache_));
 }
 
 TEST(OpenMark, WarnsOnceWhenTheMarkedRootWasReplacedByAnotherOfItsGeneration) {
