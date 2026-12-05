@@ -3,6 +3,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
+#include <set>
+#include <stdexcept>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -88,13 +90,19 @@ void OutputFile::write_at(ByteView data, std::uint64_t offset) const {
   write_all_at(fd_.get(), data, offset, part_.string());
 }
 
-void OutputFile::finish(bool overwrite, std::int64_t mtime_ns, std::uint32_t mode) {
+void OutputFile::seal(std::int64_t mtime_ns, std::uint32_t mode) {
   const std::array<timespec, 2> times{timespec{0, UTIME_NOW}, to_timespec(mtime_ns)};
   if (::fchmod(fd_.get(), static_cast<mode_t>(mode & kRestoredModeBits)) != 0 ||
       ::futimens(fd_.get(), times.data()) != 0 || ::fsync(fd_.get()) != 0) {
     throw VaultError(errno_message("cannot finish " + part_.string()));
   }
   fd_.reset();
+}
+
+void OutputFile::publish(bool overwrite) {
+  if (fd_.valid()) {
+    throw std::logic_error("OutputFile::publish() before seal()");
+  }
   if (overwrite) {
     if (::rename(part_.c_str(), destination_.c_str()) != 0) {
       throw VaultError(errno_message("cannot move the restored file to " + destination_.string()));
@@ -111,7 +119,25 @@ void OutputFile::finish(bool overwrite, std::int64_t mtime_ns, std::uint32_t mod
     }
   }
   part_.clear();
-  sync_directory(parent_of(destination_));
+}
+
+void publish_all(std::span<const std::unique_ptr<OutputFile>> files, bool overwrite) {
+  std::set<std::filesystem::path> directories;
+  const auto sync_all = [&directories] {
+    for (const std::filesystem::path& dir : directories) {
+      sync_directory(dir);
+    }
+  };
+  try {
+    for (const std::unique_ptr<OutputFile>& file : files) {
+      file->publish(overwrite);
+      directories.insert(parent_of(file->destination()));
+    }
+  } catch (...) {
+    sync_all();
+    throw;
+  }
+  sync_all();
 }
 
 void OutputFile::discard() noexcept {

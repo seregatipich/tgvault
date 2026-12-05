@@ -136,6 +136,19 @@ def test_directory_put_and_prefix_get(inited: Vault) -> None:
         assert int(path.stat().st_mtime) == MTIME + int(relative.rsplit("file", 1)[1][:-4]) * 60
 
 
+def test_prefix_get_of_more_files_than_the_descriptor_limit(inited: Vault) -> None:
+    tree = inited.work / "many"
+    files = {f"f{index:03}.bin": random_bytes(300, index) for index in range(150)}
+    for name, content in files.items():
+        write_file(tree / name, content)
+    inited.ok("put", str(tree))
+
+    inited.ok("get", "many/", str(inited.work / "restored"), fd_limit=48)
+
+    for name, content in files.items():
+        assert (inited.work / "restored" / name).read_bytes() == content
+
+
 def test_put_with_name_prefixes_a_directory(inited: Vault) -> None:
     write_file(inited.work / "src" / "x" / "y.txt", b"y" * 10)
     inited.ok("put", str(inited.work / "src"), "--name", "backup")

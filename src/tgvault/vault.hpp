@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,11 @@ struct EngineOptions {
   /// Commit uploaded packs this often, so a failed upload resumes without sending them again;
   /// each checkpoint costs one root edit.
   std::size_t checkpoint_packs = 8;
+
+  /// `threads`, or one per CPU when it is 0.
+  [[nodiscard]] unsigned worker_threads() const noexcept {
+    return threads != 0 ? threads : std::max(1U, std::thread::hardware_concurrency());
+  }
 };
 
 /// Byte counters the CLI shows while a transfer runs; written by the engine's threads.

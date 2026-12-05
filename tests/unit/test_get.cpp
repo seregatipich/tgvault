@@ -1,6 +1,6 @@
 // Vault::get: the restore pipeline over the in-memory chat. Round trips of every file shape,
-// progress, destination checks, damaged packs, Range planning, shared chunks and download
-// concurrency.
+// progress, destination checks, damaged packs, Range planning, shared chunks, download
+// concurrency and batches under a low descriptor limit.
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <utility>
 #include <vector>
@@ -331,6 +332,83 @@ TEST(Concurrency, FetchesInFlightReachButNeverExceedDownloads) {
 
   EXPECT_EQ(bench.chat().max_in_flight(Call::kFetch), 3U);
   EXPECT_EQ(read_file(bench.out("data")), data);
+}
+
+/// Lowers the soft limit on open descriptors while it lives.
+class DescriptorLimit {
+ public:
+  explicit DescriptorLimit(rlim_t soft) {
+    if (::getrlimit(RLIMIT_NOFILE, &saved_) != 0) {
+      throw std::runtime_error("getrlimit failed");
+    }
+    rlimit lowered = saved_;
+    lowered.rlim_cur = soft;
+    if (::setrlimit(RLIMIT_NOFILE, &lowered) != 0) {
+      throw std::runtime_error("setrlimit failed");
+    }
+  }
+  DescriptorLimit(const DescriptorLimit&) = delete;
+  DescriptorLimit(DescriptorLimit&&) = delete;
+  DescriptorLimit& operator=(const DescriptorLimit&) = delete;
+  DescriptorLimit& operator=(DescriptorLimit&&) = delete;
+  ~DescriptorLimit() { ::setrlimit(RLIMIT_NOFILE, &saved_); }
+
+ private:
+  rlimit saved_{};
+};
+
+/// A soft limit of 48 descriptors leaves batches of 8 output files.
+constexpr rlim_t kLowLimit = 48;
+
+/// Files "f0", "f1", ... of `size` + i bytes each.
+std::vector<std::pair<std::string, Bytes>> numbered_files(std::size_t count, std::size_t size) {
+  std::vector<std::pair<std::string, Bytes>> files;
+  files.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    files.emplace_back("f" + std::to_string(i), random_bytes(size + i, 100 + i));
+  }
+  return files;
+}
+
+std::vector<std::string> names_of(const std::vector<std::pair<std::string, Bytes>>& files) {
+  std::vector<std::string> names;
+  names.reserve(files.size());
+  for (const auto& [name, data] : files) {
+    names.push_back(name);
+  }
+  return names;
+}
+
+TEST(Descriptors, MoreFilesThanTheLimitAreRestoredInBatches) {
+  Bench bench;
+  const std::vector<std::pair<std::string, Bytes>> files = numbered_files(100, 500);
+  bench.store(files);
+
+  {
+    const DescriptorLimit limit(kLowLimit);
+    bench.get(names_of(files));
+  }
+
+  for (const auto& [name, data] : files) {
+    EXPECT_EQ(read_file(bench.out(name)), data) << name;
+    EXPECT_EQ(mode_of(bench.out(name)), kMode) << name;
+  }
+  EXPECT_FALSE(has_part_file(bench.out_dir()));
+}
+
+TEST(Descriptors, AFailureInALaterBatchPublishesNothing) {
+  Bench bench;
+  const std::vector<std::pair<std::string, Bytes>> files = numbered_files(20, 20'000);
+  bench.store(files);
+  // f12 lies in the second batch (f8 to f15), after the first batch was restored and sealed.
+  bench.chat().damage(bench.pack_of("f12").message_id, kPackHeader.size() + 100);
+
+  {
+    const DescriptorLimit limit(kLowLimit);
+    EXPECT_THROW(bench.get(names_of(files)), IntegrityError);
+  }
+
+  EXPECT_TRUE(std::filesystem::is_empty(bench.out_dir()));
 }
 
 }  // namespace

@@ -7,7 +7,8 @@
 // asking only for the span that holds needed blobs (HTTP Range, or a direct read on a local
 // server). Workers authenticate, decompress and verify each blob, then write it straight to its
 // offsets in private temporary files. Only when every byte is written and verified are the files
-// moved into place. A budget of (downloads + 2) pack buffers bounds memory.
+// moved into place. A budget of (downloads + 2) pack buffers bounds memory, and files are restored
+// in batches that keep the open temporary files within the process's descriptor limit.
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +16,8 @@
 #include <memory>
 #include <optional>
 #include <semaphore>
+#include <span>
+#include <sys/resource.h>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -31,6 +34,10 @@ namespace {
 
 constexpr std::ptrdiff_t kMaxBuffers = 1024;
 constexpr std::chrono::milliseconds kBudgetPoll{100};
+/// Descriptors left to everything but the output files: connections, standard streams, caches.
+constexpr rlim_t kReservedFiles = 64;
+constexpr std::size_t kMinOpenOutputs = 8;
+constexpr std::size_t kMaxOpenOutputs = std::size_t{1} << 16U;
 
 struct Target {
   OutputFile* file = nullptr;
@@ -98,8 +105,19 @@ std::pair<std::uint64_t, std::uint64_t> span_of(const PackPlan& plan, const Pack
   return {first, last};
 }
 
-std::vector<PackPlan> plan_restore(const State& state, const std::vector<GetTarget>& targets,
-                                   const std::vector<std::unique_ptr<OutputFile>>& outputs) {
+/// Output files one batch of a restore may keep open: half of what the soft RLIMIT_NOFILE
+/// leaves after kReservedFiles.
+std::size_t open_outputs_budget() {
+  rlimit limit{};
+  if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+    return kMaxOpenOutputs;
+  }
+  const rlim_t spare = limit.rlim_cur > kReservedFiles ? limit.rlim_cur - kReservedFiles : 0;
+  return std::clamp(static_cast<std::size_t>(spare / 2), kMinOpenOutputs, kMaxOpenOutputs);
+}
+
+std::vector<PackPlan> plan_restore(const State& state, std::span<const GetTarget> targets,
+                                   std::span<const std::unique_ptr<OutputFile>> outputs) {
   std::map<std::uint32_t, PackPlan> plans;
   std::unordered_map<ChunkId, std::pair<std::uint32_t, std::size_t>, ChunkIdHash> seen;
   for (std::size_t i = 0; i < targets.size(); ++i) {
@@ -139,7 +157,7 @@ class Restorer {
         keys_(&keys),
         plans_(&plans),
         progress_(&progress),
-        workers_(options.threads != 0 ? options.threads : std::max(1U, std::thread::hardware_concurrency())),
+        workers_(options.worker_threads()),
         downloaders_(static_cast<unsigned>(
             std::min<std::size_t>(std::max(1U, options.downloads), std::max<std::size_t>(1, plans.size())))),
         budget_(std::min<std::ptrdiff_t>(kMaxBuffers, downloaders_ + 2)),
@@ -235,19 +253,26 @@ void Vault::get(const std::vector<GetTarget>& targets, bool overwrite, TransferP
                 std::stop_token stop) {
   for (const GetTarget& target : targets) {
     check_destination(target.destination, overwrite);
-  }
-  std::vector<std::unique_ptr<OutputFile>> outputs;
-  outputs.reserve(targets.size());
-  for (const GetTarget& target : targets) {
-    outputs.push_back(std::make_unique<OutputFile>(target.destination, target.entry->size, overwrite));
     progress.total += target.entry->size;
   }
-  const std::vector<PackPlan> plans = plan_restore(state_, targets, outputs);
-  Restorer restorer(state_, *transport_, keys_, options_, plans, progress, std::move(stop));
-  restorer.run();
-  for (std::size_t i = 0; i < targets.size(); ++i) {
-    outputs[i]->finish(overwrite, targets[i].entry->mtime_ns, targets[i].entry->mode);
+  const std::size_t batch = open_outputs_budget();
+  std::vector<std::unique_ptr<OutputFile>> outputs;
+  outputs.reserve(targets.size());
+  for (std::size_t begin = 0; begin < targets.size(); begin += batch) {
+    const std::size_t count = std::min(batch, targets.size() - begin);
+    for (std::size_t i = begin; i < begin + count; ++i) {
+      outputs.push_back(std::make_unique<OutputFile>(targets[i].destination, targets[i].entry->size, overwrite));
+    }
+    const std::span<const GetTarget> batch_targets = std::span(targets).subspan(begin, count);
+    const std::span<const std::unique_ptr<OutputFile>> batch_outputs = std::span(outputs).subspan(begin, count);
+    const std::vector<PackPlan> plans = plan_restore(state_, batch_targets, batch_outputs);
+    Restorer(state_, *transport_, keys_, options_, plans, progress, stop).run();
+    // Sealing closes the batch's descriptors; fsyncs of many small files go faster side by side.
+    parallel_for(count, options_.worker_threads(), stop, [&](std::size_t i) {
+      batch_outputs[i]->seal(batch_targets[i].entry->mtime_ns, batch_targets[i].entry->mode);
+    });
   }
+  publish_all(outputs, overwrite);
 }
 
 }  // namespace tgvault

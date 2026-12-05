@@ -3,7 +3,10 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <filesystem>
+#include <iterator>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -56,6 +59,18 @@ UniqueFd open_file(const std::filesystem::path& path, int flags) {
   return UniqueFd(::open(path.c_str(), flags | O_CLOEXEC, 0600));  // NOLINT(*-vararg): POSIX open
 }
 
+/// Seals and publishes `file`, as a restore does.
+void finish(OutputFile& file, bool overwrite, std::int64_t mtime_ns, std::uint32_t mode) {
+  file.seal(mtime_ns, mode);
+  file.publish(overwrite);
+}
+
+/// Descriptors this process has open.
+std::size_t open_descriptors() {
+  const auto entries = std::filesystem::directory_iterator("/proc/self/fd");
+  return static_cast<std::size_t>(std::distance(begin(entries), end(entries)));
+}
+
 TEST(OutputFile, WritesAtOffsetsOutOfOrder) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out.bin";
@@ -66,7 +81,7 @@ TEST(OutputFile, WritesAtOffsetsOutOfOrder) {
     file.write_at(view.subspan(6000), 6000);
     file.write_at(view.subspan(0, 3000), 0);
     file.write_at(view.subspan(3000, 3000), 3000);
-    file.finish(false, kMtimeNs, 0644);
+    finish(file, false, kMtimeNs, 0644);
   }
   EXPECT_EQ(read_file(path), data);
   EXPECT_TRUE(parts_of(temp.path(), "out.bin").empty());
@@ -85,7 +100,7 @@ TEST(OutputFile, ConcurrentWritesOfDisjointRanges) {
       writers.emplace_back([&, i] { file.write_at(ByteView(data).subspan(i * kPiece, kPiece), i * kPiece); });
     }
   }
-  file.finish(false, kMtimeNs, 0600);
+  finish(file, false, kMtimeNs, 0600);
   EXPECT_EQ(read_file(path), data);
 }
 
@@ -94,7 +109,7 @@ TEST(OutputFile, UnwrittenRangesAreZeroAndSizeIsKept) {
   const std::filesystem::path path = temp / "sparse.bin";
   OutputFile file(path, 100, false);
   file.write_at(random_bytes(10, 3), 50);
-  file.finish(false, kMtimeNs, 0644);
+  finish(file, false, kMtimeNs, 0644);
   Bytes expected(100);
   const Bytes middle = random_bytes(10, 3);
   std::ranges::copy(middle, expected.begin() + 50);
@@ -105,48 +120,66 @@ TEST(OutputFile, EmptyFile) {
   const TempDir temp;
   const std::filesystem::path path = temp / "empty";
   OutputFile file(path, 0, false);
-  file.finish(false, kMtimeNs, 0644);
+  finish(file, false, kMtimeNs, 0644);
   EXPECT_EQ(read_file(path), Bytes{});
 }
 
-TEST(OutputFile, FinishSetsModeAndNanosecondMtime) {
+TEST(OutputFile, SealSetsModeAndNanosecondMtime) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out";
   OutputFile file(path, 1, false);
   file.write_at(random_bytes(1, 4), 0);
-  file.finish(false, kMtimeNs, 0754);
+  finish(file, false, kMtimeNs, 0754);
   const struct stat info = stat_of(path);
   EXPECT_EQ(info.st_mode & 07777U, 0754U);
   EXPECT_EQ(info.st_mtim.tv_sec, 1'700'000'000);
   EXPECT_EQ(info.st_mtim.tv_nsec, 123'456'789);
 }
 
-TEST(OutputFile, FinishDropsSpecialModeBits) {
+TEST(OutputFile, SealDropsSpecialModeBits) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out";
   OutputFile file(path, 0, false);
-  file.finish(false, kMtimeNs, 0104755);
+  finish(file, false, kMtimeNs, 0104755);
   EXPECT_EQ(stat_of(path).st_mode & 07777U, 0755U);
 }
 
-TEST(OutputFile, FinishHandlesMtimeBeforeTheEpoch) {
+TEST(OutputFile, SealHandlesMtimeBeforeTheEpoch) {
   const TempDir temp;
   const std::filesystem::path path = temp / "old";
   OutputFile file(path, 0, false);
-  file.finish(false, -1'500'000'000, 0644);
+  finish(file, false, -1'500'000'000, 0644);
   const struct stat info = stat_of(path);
   EXPECT_EQ(info.st_mtim.tv_sec, -2);
   EXPECT_EQ(info.st_mtim.tv_nsec, 500'000'000);
 }
 
-TEST(OutputFile, DestinationIsUntouchedUntilFinish) {
+TEST(OutputFile, DestinationIsUntouchedUntilPublish) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out";
   OutputFile file(path, 4, false);
   file.write_at(random_bytes(4, 5), 0);
+  file.seal(kMtimeNs, 0644);
   EXPECT_FALSE(std::filesystem::exists(path));
-  file.finish(false, kMtimeNs, 0644);
+  file.publish(false);
   EXPECT_TRUE(std::filesystem::exists(path));
+}
+
+TEST(OutputFile, SealClosesTheDescriptorAndKeepsThePart) {
+  const TempDir temp;
+  const std::size_t before = open_descriptors();
+  OutputFile file(temp / "out", 4, false);
+  EXPECT_EQ(open_descriptors(), before + 1);
+  file.seal(kMtimeNs, 0644);
+  EXPECT_EQ(open_descriptors(), before);
+  EXPECT_EQ(parts_of(temp.path(), "out").size(), 1U);
+}
+
+TEST(OutputFile, PublishBeforeSealIsALogicError) {
+  const TempDir temp;
+  OutputFile file(temp / "out", 4, false);
+  EXPECT_THROW(file.publish(false), std::logic_error);
+  EXPECT_FALSE(std::filesystem::exists(temp / "out"));
 }
 
 TEST(OutputFile, PartFileIsPrivateWhileWriting) {
@@ -163,7 +196,7 @@ TEST(OutputFile, CreatesMissingParentDirectories) {
   const std::filesystem::path path = temp / "a" / "b" / "out";
   OutputFile file(path, 3, false);
   file.write_at(random_bytes(3, 6), 0);
-  file.finish(false, kMtimeNs, 0644);
+  finish(file, false, kMtimeNs, 0644);
   EXPECT_EQ(read_file(path), random_bytes(3, 6));
 }
 
@@ -177,6 +210,15 @@ TEST(OutputFile, DestroyingAnUnfinishedFileRemovesThePart) {
   EXPECT_TRUE(std::filesystem::is_empty(temp.path()));
 }
 
+TEST(OutputFile, DestroyingASealedUnpublishedFileRemovesThePart) {
+  const TempDir temp;
+  {
+    OutputFile file(temp / "out", 16, false);
+    file.seal(kMtimeNs, 0644);
+  }
+  EXPECT_TRUE(std::filesystem::is_empty(temp.path()));
+}
+
 TEST(OutputFile, ExistingDestinationIsNotReplacedWithoutOverwrite) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out";
@@ -186,14 +228,14 @@ TEST(OutputFile, ExistingDestinationIsNotReplacedWithoutOverwrite) {
   EXPECT_TRUE(parts_of(temp.path(), "out").empty());
 }
 
-TEST(OutputFile, DestinationThatAppearsBeforeFinishIsNotReplaced) {
+TEST(OutputFile, DestinationThatAppearsBeforePublishIsNotReplaced) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out";
   {
     OutputFile file(path, 8, false);
     file.write_at(random_bytes(8, 9), 0);
     write_file(path, random_bytes(8, 10));
-    EXPECT_EQ(error_of<VaultError>([&] { file.finish(false, kMtimeNs, 0644); }), already_exists(path));
+    EXPECT_EQ(error_of<VaultError>([&] { finish(file, false, kMtimeNs, 0644); }), already_exists(path));
   }
   EXPECT_EQ(read_file(path), random_bytes(8, 10));
   EXPECT_TRUE(parts_of(temp.path(), "out").empty());
@@ -205,7 +247,7 @@ TEST(OutputFile, OverwriteReplacesTheDestination) {
   write_file(path, random_bytes(100, 11));
   OutputFile file(path, 8, true);
   file.write_at(random_bytes(8, 12), 0);
-  file.finish(true, kMtimeNs, 0644);
+  finish(file, true, kMtimeNs, 0644);
   EXPECT_EQ(read_file(path), random_bytes(8, 12));
   EXPECT_TRUE(parts_of(temp.path(), "out").empty());
 }
@@ -215,6 +257,42 @@ TEST(OutputFile, DirectoryDestinationIsRefusedEvenWithOverwrite) {
   const std::filesystem::path path = temp / "dir";
   std::filesystem::create_directory(path);
   EXPECT_EQ(error_of<VaultError>([&] { const OutputFile file(path, 0, true); }), path.string() + " is a directory");
+}
+
+/// Output files for `names` under `dir`, each written with `size` bytes from seed `seed` and sealed.
+std::vector<std::unique_ptr<OutputFile>> sealed_files(const std::filesystem::path& dir,
+                                                      const std::vector<std::string>& names, std::uint64_t seed) {
+  std::vector<std::unique_ptr<OutputFile>> files;
+  for (const std::string& name : names) {
+    files.push_back(std::make_unique<OutputFile>(dir / name, 8, false));
+    files.back()->write_at(random_bytes(8, seed++), 0);
+    files.back()->seal(kMtimeNs, 0644);
+  }
+  return files;
+}
+
+TEST(PublishAll, MovesEveryFileIntoPlace) {
+  const TempDir temp;
+  const std::vector<std::unique_ptr<OutputFile>> files = sealed_files(temp.path(), {"a", "sub/b", "sub/c"}, 20);
+  publish_all(files, false);
+  EXPECT_EQ(read_file(temp / "a"), random_bytes(8, 20));
+  EXPECT_EQ(read_file(temp / "sub" / "b"), random_bytes(8, 21));
+  EXPECT_EQ(read_file(temp / "sub" / "c"), random_bytes(8, 22));
+  EXPECT_TRUE(parts_of(temp / "sub", "b").empty());
+}
+
+TEST(PublishAll, StopsAtTheFirstFailureAndKeepsTheFilesBeforeIt) {
+  const TempDir temp;
+  {
+    const std::vector<std::unique_ptr<OutputFile>> files = sealed_files(temp.path(), {"a", "b", "c"}, 30);
+    write_file(temp / "b", random_bytes(8, 40));
+    EXPECT_EQ(error_of<VaultError>([&] { publish_all(files, false); }), already_exists(temp / "b"));
+    EXPECT_EQ(read_file(temp / "a"), random_bytes(8, 30));
+    EXPECT_FALSE(std::filesystem::exists(temp / "c"));
+  }
+  EXPECT_EQ(read_file(temp / "b"), random_bytes(8, 40));
+  EXPECT_TRUE(parts_of(temp.path(), "b").empty());
+  EXPECT_TRUE(parts_of(temp.path(), "c").empty());
 }
 
 TEST(CheckDestination, MissingPathPasses) {

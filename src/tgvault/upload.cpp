@@ -153,8 +153,7 @@ class Uploader {
         stop_(stop),
         latch_(std::move(stop)),
         chunker_(vault.keys().gear(), vault.chunk_params()),
-        workers_(vault.options().threads != 0 ? vault.options().threads
-                                              : std::max(1U, std::thread::hardware_concurrency())),
+        workers_(vault.options().worker_threads()),
         readers_(static_cast<unsigned>(std::min<std::size_t>(kMaxReaders, sources.size()))),
         uploaders_(std::max(1U, vault.options().uploads)),
         chunks_(std::size_t{2} * workers_),

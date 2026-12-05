@@ -47,17 +47,27 @@ class Vault:
     env: dict[str, str] = field(default_factory=dict)
 
     def run(
-        self, *args: str, env: dict[str, str | None] | None = None, cwd: Path | None = None
+        self,
+        *args: str,
+        env: dict[str, str | None] | None = None,
+        cwd: Path | None = None,
+        fd_limit: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Run ``tgvault ARGS``; a ``None`` value in ``env`` removes that variable."""
+        """Run ``tgvault ARGS``; a ``None`` value in ``env`` removes that variable.
+
+        ``fd_limit`` caps the open descriptors of the process (soft and hard limit).
+        """
         full: dict[str, str] = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.work)} | self.env
         for key, value in (env or {}).items():
             if value is None:
                 full.pop(key, None)
             else:
                 full[key] = value
+        command = [str(BINARY), *args]
+        if fd_limit is not None:
+            command = ["sh", "-c", f'ulimit -n {fd_limit} && exec "$0" "$@"', *command]
         return subprocess.run(  # noqa: S603
-            [str(BINARY), *args],
+            command,
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -68,10 +78,14 @@ class Vault:
         )
 
     def ok(
-        self, *args: str, env: dict[str, str | None] | None = None, cwd: Path | None = None
+        self,
+        *args: str,
+        env: dict[str, str | None] | None = None,
+        cwd: Path | None = None,
+        fd_limit: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run a command that must exit 0 with an empty stderr."""
-        result = self.run(*args, env=env, cwd=cwd)
+        result = self.run(*args, env=env, cwd=cwd, fd_limit=fd_limit)
         assert result.returncode == 0, result.stderr
         assert result.stderr == ""
         return result
