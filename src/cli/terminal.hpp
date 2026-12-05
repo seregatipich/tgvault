@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 
@@ -13,8 +14,10 @@ namespace tgvault::cli {
 [[nodiscard]] bool stdin_is_terminal() noexcept;
 [[nodiscard]] bool stderr_is_terminal() noexcept;
 
-/// Reads a line from the controlling terminal with echo off. Throws VaultError.
-std::string read_secret(const std::string& prompt);
+/// Reads a line from the controlling terminal with echo off, and restores the terminal however
+/// the read ends. Throws CancelledError once `stop` is requested (Ctrl+C at the prompt), and
+/// VaultError when there is no terminal.
+std::string read_secret(const std::string& prompt, std::stop_token stop);
 
 /// "512 B", then one decimal and KiB, MiB, GiB or TiB.
 std::string format_size(std::uint64_t bytes);

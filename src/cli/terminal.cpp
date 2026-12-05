@@ -1,14 +1,19 @@
 #include "terminal.hpp"
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <fcntl.h>
 #include <format>
 #include <iostream>
+#include <optional>
+#include <poll.h>
+#include <string>
 #include <termios.h>
 #include <unistd.h>
+#include <utility>
 
 #include <tgvault/errors.hpp>
 #include <tgvault/fd.hpp>
@@ -21,11 +26,62 @@ constexpr std::array<std::string_view, 5> kUnits{"B", "KiB", "MiB", "GiB", "TiB"
 constexpr double kUnitStep = 1024.0;
 constexpr std::int64_t kNanosPerSecond = 1'000'000'000;
 constexpr std::chrono::milliseconds kRedraw{250};
+/// How often a prompt checks for a stop request while it waits for a line.
+constexpr int kPromptPollMs = 100;
 
 /// Writes to the terminal; a failed echo of a prompt is not worth an error.
 void say(int fd, std::string_view text) noexcept {
   const ssize_t written = ::write(fd, text.data(), text.size());
   static_cast<void>(written);
+}
+
+/// Turns the echo of terminal `fd` off while it lives.
+class HiddenInput {
+ public:
+  explicit HiddenInput(int fd) : fd_(fd), active_(::tcgetattr(fd, &saved_) == 0) {
+    if (active_) {
+      termios hidden = saved_;
+      hidden.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+      ::tcsetattr(fd_, TCSAFLUSH, &hidden);
+    }
+  }
+  HiddenInput(const HiddenInput&) = delete;
+  HiddenInput(HiddenInput&&) = delete;
+  HiddenInput& operator=(const HiddenInput&) = delete;
+  HiddenInput& operator=(HiddenInput&&) = delete;
+  ~HiddenInput() {
+    if (active_) {
+      ::tcsetattr(fd_, TCSAFLUSH, &saved_);
+    }
+  }
+
+ private:
+  int fd_;
+  termios saved_{};
+  bool active_;
+};
+
+/// Reads one line from terminal `fd`; nothing more once `stop` is requested. Signals are blocked
+/// in this thread (main.cpp waits for them in another), so a blocking read would never notice
+/// Ctrl+C: it polls instead.
+std::optional<std::string> read_line(int fd, const std::stop_token& stop) {
+  std::string line;
+  pollfd wait{.fd = fd, .events = POLLIN, .revents = 0};
+  while (!stop.stop_requested()) {
+    const int ready = ::poll(&wait, 1, kPromptPollMs);
+    if (ready < 0 && errno != EINTR) {
+      throw VaultError(errno_message("cannot read from the terminal"));
+    }
+    if (ready <= 0) {
+      continue;
+    }
+    char c = 0;
+    if (::read(fd, &c, 1) != 1 || c == '\n') {
+      return line;
+    }
+    line.push_back(c);
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -38,32 +94,26 @@ bool stderr_is_terminal() noexcept {
   return ::isatty(STDERR_FILENO) == 1;
 }
 
-std::string read_secret(const std::string& prompt) {
+std::string read_secret(const std::string& prompt, std::stop_token stop) {
   const UniqueFd tty(::open("/dev/tty", O_RDWR | O_CLOEXEC));  // NOLINT(*-vararg)
   if (!tty.valid()) {
     throw VaultError(errno_message("cannot open the terminal"));
   }
-  say(tty.get(), prompt);
-  termios saved{};
-  const bool can_hide = ::tcgetattr(tty.get(), &saved) == 0;
-  if (can_hide) {
-    termios hidden = saved;
-    hidden.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-    ::tcsetattr(tty.get(), TCSAFLUSH, &hidden);
-  }
-  std::string line;
-  char c = 0;
-  while (::read(tty.get(), &c, 1) == 1 && c != '\n') {
-    line.push_back(c);
-  }
-  if (can_hide) {
-    ::tcsetattr(tty.get(), TCSAFLUSH, &saved);
+  std::optional<std::string> line;
+  {
+    // Echo goes off before the prompt shows, so nothing typed after it is echoed or flushed.
+    const HiddenInput hidden(tty.get());
+    say(tty.get(), prompt);
+    line = read_line(tty.get(), stop);
   }
   say(tty.get(), "\n");
-  if (!line.empty() && line.back() == '\r') {
-    line.pop_back();
+  if (!line) {
+    throw CancelledError();
   }
-  return line;
+  if (!line->empty() && line->back() == '\r') {
+    line->pop_back();
+  }
+  return std::move(*line);
 }
 
 std::string format_size(std::uint64_t bytes) {

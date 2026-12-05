@@ -16,15 +16,15 @@ namespace tgvault::cli {
 
 namespace {
 
-std::string passphrase_for(const Settings& settings, bool confirm) {
+std::string passphrase_for(const Settings& settings, bool confirm, std::stop_token stop) {
   if (!settings.passphrase.empty()) {
     return settings.passphrase;
   }
   if (!stdin_is_terminal()) {
     throw VaultError("TGVAULT_PASSPHRASE is not set and there is no terminal to ask for it");
   }
-  std::string passphrase = read_secret("Vault passphrase: ");
-  if (confirm && read_secret("Repeat the passphrase: ") != passphrase) {
+  std::string passphrase = read_secret("Vault passphrase: ", stop);
+  if (confirm && read_secret("Repeat the passphrase: ", stop) != passphrase) {
     throw VaultError("the passphrases do not match");
   }
   return passphrase;
@@ -157,7 +157,7 @@ int run(const Command& command, const Settings& settings, std::stop_token stop) 
     return show_chats(transport, stop);
   }
   settings.require_chat_id();
-  const std::string passphrase = passphrase_for(settings, command.name == "init");
+  const std::string passphrase = passphrase_for(settings, command.name == "init", stop);
   const CatalogCache cache(settings.vault_cache_dir());
   UniqueFd lock;
   if (command.name == "init" || command.name == "put" || command.name == "rm") {
