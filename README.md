@@ -59,8 +59,8 @@
 
 ## Сборка
 
-Нужны компилятор с C++23 (GCC 13+ или Clang 18+), CMake 3.28+, Ninja, OpenSSL 3, libcurl,
-zstd, nlohmann-json и GoogleTest. Ubuntu 24.04:
+Нужны компилятор с C++23 (GCC 13+ или Clang 18+), CMake 3.28+, Ninja, OpenSSL 3, libcurl 7.85+,
+zstd 1.5+, nlohmann-json 3.10+ и GoogleTest. Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential cmake ninja-build pkg-config libssl-dev libcurl4-openssl-dev \
@@ -69,6 +69,8 @@ cmake --preset release && cmake --build --preset release
 sudo cmake --install build/release      # /usr/local/bin/tgvault
 ```
 
+Любая сборка — позиционно-независимый исполняемый файл с защитой стека и полным RELRO;
+оптимизированная сборка без санитайзеров добавляет `_FORTIFY_SOURCE=3`.
 `-DTGVAULT_NATIVE=ON` собирает под процессор сборочной машины (`-march=native`).
 
 ## Настройка

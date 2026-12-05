@@ -16,7 +16,8 @@ set(TGVAULT_SANITIZERS "" CACHE STRING "Comma-separated -fsanitize= list, e.g. a
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
-find_package(CURL 7.80 REQUIRED)
+# 7.85 brings CURLOPT_PROTOCOLS_STR.
+find_package(CURL 7.85 REQUIRED)
 find_package(nlohmann_json 3.10 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd>=1.5)
@@ -29,6 +30,19 @@ target_compile_options(tgvault_flags INTERFACE
   -Wimplicit-fallthrough -Wmissing-declarations -Wundef
   $<$<CXX_COMPILER_ID:GNU>:-Wduplicated-cond -Wduplicated-branches -Wlogical-op>
   $<$<CXX_COMPILER_ID:Clang>:-Wshorten-64-to-32 -Wextra-semi -Wunreachable-code -Wcomma>)
+# Hardening in every build: stack protector and stack clash checks, full RELRO and position
+# independent executables. _FORTIFY_SOURCE needs optimization and clashes with the sanitizers,
+# so only optimized builds without them get it. _GLIBCXX_ASSERTIONS is left out: it would add
+# bounds checks to the inner loops of chunking and hashing.
+include(CheckPIESupported)
+check_pie_supported()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+target_compile_options(tgvault_flags INTERFACE -fstack-protector-strong -fstack-clash-protection)
+if(NOT TGVAULT_SANITIZERS)
+  target_compile_options(tgvault_flags INTERFACE
+    "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=3>")
+endif()
+target_link_options(tgvault_flags INTERFACE "LINKER:-z,relro,-z,now")
 if(TGVAULT_NATIVE)
   target_compile_options(tgvault_flags INTERFACE -march=native)
 endif()
