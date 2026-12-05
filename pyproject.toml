@@ -1,0 +1,75 @@
+[project]
+name = "tgvault"
+version = "0.1.0"
+description = "Encrypted file storage in a Telegram chat, split into shards a bot can upload and download"
+readme = "README.md"
+authors = [
+    { name = "seregatipich", email = "seregatipich@outlook.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.34.0",
+    "aiohttp>=3.12",
+    "cryptography>=51.0.1",
+]
+
+[project.scripts]
+tgvault = "tgvault.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812", # conflicts with the formatter
+    "CPY001", # licensing policy, not code quality: the project has no copyright header policy
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"src/tgvault/cli.py" = ["T201"] # a CLI prints by design
+"tests/**" = [
+    "D",       # test names document the tests
+    "S101",    # pytest asserts
+    "PLR2004", # literal expectations read better inline
+    "S105",    # fake credentials of the fake Bot API
+]
+
+[tool.mypy]
+strict = true
+warn_unreachable = true
+enable_error_code = [
+    "deprecated",
+    "exhaustive-match",
+    "explicit-override",
+    "ignore-without-code",
+    "mutable-override",
+    "possibly-undefined",
+    "redundant-expr",
+    "redundant-self",
+    "truthy-bool",
+    "truthy-iterable",
+    "unimported-reveal",
+    "unused-awaitable",
+    "unused-ignore",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+filterwarnings = ["error"]
