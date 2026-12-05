@@ -21,6 +21,9 @@ PROMPT = b"Vault passphrase: "
 TIMEOUT = 60
 INTERRUPTED = 130
 CTRL_C = b"\x03"
+# A second Ctrl+C this soon after the first usually comes before the prompt has seen the first.
+QUICK_SECOND_KEY = 0.005
+QUICK_TRIES = 5
 
 
 class Terminal:
@@ -91,10 +94,21 @@ def test_passphrase_typed_at_the_prompt_is_not_echoed(inited: Vault) -> None:
         assert terminal.echoes()
 
 
-def test_ctrl_c_at_the_prompt_interrupts_and_restores_the_echo(inited: Vault) -> None:
-    with Terminal(inited, "ls") as terminal:
+def test_ctrl_c_at_the_prompt_interrupts_and_restores_the_echo(vault: Vault) -> None:
+    with Terminal(vault, "ls") as terminal:
         terminal.read_until(PROMPT)
         terminal.type(CTRL_C)
         assert terminal.wait() == INTERRUPTED
         assert terminal.output.endswith(b"tgvault: interrupted\r\n")
         assert terminal.echoes()
+
+
+def test_second_ctrl_c_at_the_prompt_ends_tgvault_with_the_echo_back_on(vault: Vault) -> None:
+    for _ in range(QUICK_TRIES):
+        with Terminal(vault, "ls") as terminal:
+            terminal.read_until(PROMPT)
+            terminal.type(CTRL_C)
+            time.sleep(QUICK_SECOND_KEY)
+            terminal.type(CTRL_C)
+            assert terminal.wait() == INTERRUPTED
+            assert terminal.echoes()

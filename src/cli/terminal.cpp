@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <format>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <poll.h>
 #include <string>
@@ -35,30 +36,50 @@ void say(int fd, std::string_view text) noexcept {
   static_cast<void>(written);
 }
 
-/// Turns the echo of terminal `fd` off while it lives.
+/// The terminal whose echo a prompt turned off, with its settings from before. The signal thread
+/// ends the process on a second signal without unwinding, so ~HiddenInput cannot be relied on to
+/// restore them: restore_terminal_before_exit() does it from there. Every change of the settings
+/// happens under `mutex` and none of them waits, so that thread is never held up.
+struct ChangedTerminal {
+  std::mutex mutex;
+  int fd = -1;  ///< -1 while no prompt has the echo off.
+  termios saved{};
+};
+
+ChangedTerminal& changed_terminal() {
+  static ChangedTerminal changed;
+  return changed;
+}
+
+/// Turns the echo of terminal `fd` off while it lives, discarding what was typed before.
+/// One at a time.
 class HiddenInput {
  public:
-  explicit HiddenInput(int fd) : fd_(fd), active_(::tcgetattr(fd, &saved_) == 0) {
-    if (active_) {
-      termios hidden = saved_;
-      hidden.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-      ::tcsetattr(fd_, TCSAFLUSH, &hidden);
+  explicit HiddenInput(int fd) {
+    ChangedTerminal& changed = changed_terminal();
+    const std::scoped_lock lock(changed.mutex);
+    if (::tcgetattr(fd, &changed.saved) != 0) {
+      return;
     }
+    termios hidden = changed.saved;
+    hidden.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+    changed.fd = fd;
+    ::tcsetattr(fd, TCSANOW, &hidden);
+    ::tcflush(fd, TCIFLUSH);
   }
   HiddenInput(const HiddenInput&) = delete;
   HiddenInput(HiddenInput&&) = delete;
   HiddenInput& operator=(const HiddenInput&) = delete;
   HiddenInput& operator=(HiddenInput&&) = delete;
   ~HiddenInput() {
-    if (active_) {
-      ::tcsetattr(fd_, TCSAFLUSH, &saved_);
+    ChangedTerminal& changed = changed_terminal();
+    const std::scoped_lock lock(changed.mutex);
+    if (changed.fd >= 0) {
+      ::tcsetattr(changed.fd, TCSANOW, &changed.saved);
+      ::tcflush(changed.fd, TCIFLUSH);
+      changed.fd = -1;
     }
   }
-
- private:
-  int fd_;
-  termios saved_{};
-  bool active_;
 };
 
 /// Reads one line from terminal `fd`; nothing more once `stop` is requested. Signals are blocked
@@ -92,6 +113,15 @@ bool stdin_is_terminal() noexcept {
 
 bool stderr_is_terminal() noexcept {
   return ::isatty(STDERR_FILENO) == 1;
+}
+
+void restore_terminal_before_exit() {
+  ChangedTerminal& changed = changed_terminal();
+  // Never unlocked: the process ends next, and no prompt may turn the echo off before it does.
+  changed.mutex.lock();
+  if (changed.fd >= 0) {
+    ::tcsetattr(changed.fd, TCSANOW, &changed.saved);
+  }
 }
 
 std::string read_secret(const std::string& prompt, std::stop_token stop) {

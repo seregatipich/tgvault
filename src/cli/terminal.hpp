@@ -19,6 +19,10 @@ namespace tgvault::cli {
 /// VaultError when there is no terminal.
 std::string read_secret(const std::string& prompt, std::stop_token stop);
 
+/// Turns the echo back on if a prompt is reading, and keeps prompts from turning it off again.
+/// For the thread that ends the process at once, right before it does: prompts block afterwards.
+void restore_terminal_before_exit();
+
 /// "512 B", then one decimal and KiB, MiB, GiB or TiB.
 std::string format_size(std::uint64_t bytes);
 

@@ -16,6 +16,7 @@
 
 #include "args.hpp"
 #include "commands.hpp"
+#include "terminal.hpp"
 
 namespace {
 
@@ -47,7 +48,8 @@ std::string redact(std::string text, const std::string& token) {
 }
 
 /// Turns the first SIGINT or SIGTERM into a stop request, so transfers stop cleanly and keep
-/// their checkpoints; a second one exits at once. Signals are blocked in every other thread.
+/// their checkpoints; a second one exits at once, after turning a prompt's echo back on.
+/// Signals are blocked in every other thread.
 void watch_signals(const std::stop_source& stop) {
   sigset_t signals;
   sigemptyset(&signals);
@@ -58,6 +60,7 @@ void watch_signals(const std::stop_source& stop) {
     int signal = 0;
     while (sigwait(&signals, &signal) == 0) {
       if (stop.stop_requested()) {
+        tgvault::cli::restore_terminal_before_exit();
         std::_Exit(kExitInterrupted);
       }
       stop.request_stop();
