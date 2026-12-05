@@ -340,7 +340,6 @@ void Vault::commit(Delta delta, const CommitChecks& checks, std::stop_token stop
   next.generation += 1;
   next.tail.merge(Delta(delta));
   std::vector<SegmentRef> written;
-  std::vector<SegmentRef> superseded;
   bool root_sent = false;
   try {
     Writer tail;
@@ -356,7 +355,9 @@ void Vault::commit(Delta delta, const CommitChecks& checks, std::stop_token stop
         delta.write(snapshot);
       }
       if (segments_after > kMaxSegments && (snapshot.data().size() / fragment_size() + 1) * 2 < segments_after) {
-        superseded = std::exchange(next.segments, {});
+        // The superseded segments stay in the chat: a root that replaces this one in a lost
+        // update, or an older root restored on purpose, still references them.
+        next.segments.clear();
         written = write_segments(next, snapshot.data(), stop);
       } else {
         written = write_segments(next, tail.data(), stop);
@@ -384,7 +385,6 @@ void Vault::commit(Delta delta, const CommitChecks& checks, std::stop_token stop
   }
   root_ = std::move(next);
   record_mark();
-  delete_quietly(*transport_, message_ids(superseded));
 }
 
 std::vector<std::string> Vault::remove(std::span<const std::string> names, std::stop_token stop) {

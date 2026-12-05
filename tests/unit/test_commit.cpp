@@ -185,6 +185,13 @@ Bytes root_bytes(const FakeTransport& chat) {
   return message_at(chat, pinned_id(chat)).data;
 }
 
+/// Segment documents a fresh open of the vault downloads: every fetch but the root's.
+std::size_t segments_read(FakeTransport& chat) {
+  chat.reset_counters();
+  open_vault(chat);
+  return chat.calls(Call::kFetch) - 1;
+}
+
 // Two writers.
 
 TEST(TwoWriters, SecondWriterRereadsTheRootAndRenumbersItsPacks) {
@@ -380,8 +387,8 @@ TEST(Segments, AFreshOpenRebuildsTheStateFromSegmentsAndTail) {
 /// Commits flushes of 200 names, each removing the previous batch, until a commit tries to delete
 /// segments (a compaction) or `max_rounds` is reached; `before` gets the segments before the last. @return
 /// The rounds committed.
-int commit_until_compaction(Vault& vault, const FakeTransport& chat, std::vector<std::int64_t>& before,
-                            int max_rounds) {
+int commit_until_compaction(Vault& vault, FakeTransport& chat, std::vector<std::int64_t>& before, int max_rounds) {
+  std::size_t referenced = 0;
   for (int round = 0; round < max_rounds; ++round) {
     before = ids_of(chat.documents_named(kSegmentPrefix));
     Delta delta = empty_delta(vault);
@@ -390,9 +397,11 @@ int commit_until_compaction(Vault& vault, const FakeTransport& chat, std::vector
     }
     add_names(delta, "b" + std::to_string(round) + "/", 200);
     vault.commit(std::move(delta), {}, {});
-    if (chat.calls(Call::kDelete) > 0) {
+    const std::size_t now = segments_read(chat);
+    if (now < referenced) {
       return round + 1;
     }
+    referenced = now;
   }
   return max_rounds;
 }
@@ -406,13 +415,14 @@ TEST(Segments, MoreThanSixteenSegmentsAreCompacted) {
 
   EXPECT_EQ(rounds, 17);
   EXPECT_EQ(before.size(), 16U);
-  EXPECT_EQ(chat.deleted(), before);
   // The snapshot (live files plus the delta) fits in a few fragments, all of them new.
-  const std::vector<FakeMessage> after = chat.documents_named(kSegmentPrefix);
-  ASSERT_GE(after.size(), 1U);
+  const std::vector<FakeMessage> segments = chat.documents_named(kSegmentPrefix);
+  ASSERT_GT(segments.size(), before.size());
+  const std::vector<FakeMessage> after(segments.begin() + static_cast<std::ptrdiff_t>(before.size()), segments.end());
   ASSERT_LE(after.size(), 3U);
   EXPECT_EQ(after[0].file_name, "tgvault-segment-16.bin");
   EXPECT_GT(after[0].id, before.back());
+  EXPECT_EQ(segments_read(chat), after.size());
   const std::unique_ptr<Vault> fresh = open_vault(chat);
   expect_same_state(vault->state(), fresh->state());
   EXPECT_EQ(fresh->state().files().size(), 200U);
@@ -421,23 +431,19 @@ TEST(Segments, MoreThanSixteenSegmentsAreCompacted) {
   expect_same_state(vault->state(), open_vault(chat)->state());
 }
 
-TEST(Segments, RefusedDeletesDoNotFailACompaction) {
+TEST(Segments, ACompactionKeepsTheSupersededSegments) {
   FakeTransport chat(kSmallLimit);
   const std::unique_ptr<Vault> vault = create_vault(chat);
-  chat.refuse_deletes(true);
   std::vector<std::int64_t> before;
 
-  const int rounds = commit_until_compaction(*vault, chat, before, 17);
+  ASSERT_EQ(commit_until_compaction(*vault, chat, before, 40), 17);
 
-  EXPECT_EQ(rounds, 17);
-  EXPECT_GE(chat.calls(Call::kDelete), 1U);
+  // A root that replaced this one in a lost update, or an older root restored on purpose,
+  // still references them.
   EXPECT_TRUE(chat.deleted().empty());
-  const std::vector<FakeMessage> after = chat.documents_named(kSegmentPrefix);
-  ASSERT_GT(after.size(), before.size());
-  std::vector<std::int64_t> kept = ids_of(after);
+  std::vector<std::int64_t> kept = ids_of(chat.documents_named(kSegmentPrefix));
   kept.resize(before.size());
   EXPECT_EQ(kept, before);
-  expect_same_state(vault->state(), open_vault(chat)->state());
 }
 
 // Failures.
