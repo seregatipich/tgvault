@@ -19,6 +19,11 @@ namespace {
 
 constexpr std::int64_t kNanosPerSecond = 1'000'000'000;
 constexpr std::uint32_t kRestoredModeBits = 0777;
+/// Longest file name on Linux filesystems.
+constexpr std::size_t kNameMax = 255;
+constexpr std::string_view kPartRandom = ".XXXXXX";
+/// Longest part of a destination's name that its temporary file name keeps.
+constexpr std::size_t kPartStemMax = kNameMax - 1 - kPartRandom.size() - kPartSuffix.size();
 
 timespec to_timespec(std::int64_t ns) {
   std::int64_t seconds = ns / kNanosPerSecond;
@@ -43,6 +48,19 @@ std::filesystem::path parent_of(const std::filesystem::path& path) {
   return parent.empty() ? std::filesystem::path(".") : parent;
 }
 
+/// The start of `name` that fits in a temporary file name, cut before a UTF-8 character that
+/// would not fit whole.
+std::string part_stem(const std::string& name) {
+  if (name.size() <= kPartStemMax) {
+    return name;
+  }
+  std::size_t end = kPartStemMax;
+  while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0U) == 0x80U) {
+    --end;
+  }
+  return name.substr(0, end);
+}
+
 }  // namespace
 
 void check_destination(const std::filesystem::path& path, bool overwrite) {
@@ -65,8 +83,9 @@ OutputFile::OutputFile(std::filesystem::path destination, std::uint64_t size, bo
   if (error) {
     throw VaultError("cannot create " + parent.string() + ": " + error.message());
   }
-  const std::string pattern =
-      (parent / ("." + destination_.filename().string() + ".XXXXXX" + std::string(kPartSuffix))).string();
+  const std::string pattern = (parent / ("." + part_stem(destination_.filename().string()) + std::string(kPartRandom) +
+                                         std::string(kPartSuffix)))
+                                  .string();
   std::vector<char> name(pattern.begin(), pattern.end());
   name.push_back('\0');
   const int fd = ::mkostemps(name.data(), static_cast<int>(kPartSuffix.size()), O_CLOEXEC);

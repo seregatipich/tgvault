@@ -16,8 +16,9 @@ inline constexpr std::string_view kPartSuffix = ".tgvault-part";
 
 /// A file being restored.
 ///
-/// Bytes go to a private temporary file (mode 0600, O_EXCL) next to the destination, at any
-/// offset and from any thread. seal() makes it durable, applies the stored permission bits and
+/// Bytes go to a private temporary file (mode 0600, O_EXCL) next to the destination, named
+/// ".<name>.XXXXXX.tgvault-part" with the name shortened to fit 255 bytes, at any offset and
+/// from any thread. seal() makes it durable, applies the stored permission bits and
 /// modification time, and closes it; publish() moves it into place. Until then the destination
 /// is untouched. An unpublished file is removed when the object is destroyed.
 class OutputFile {

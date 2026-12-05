@@ -219,6 +219,34 @@ TEST(OutputFile, DestroyingASealedUnpublishedFileRemovesThePart) {
   EXPECT_TRUE(std::filesystem::is_empty(temp.path()));
 }
 
+TEST(OutputFile, RestoresAFileWithTheLongestName) {
+  const TempDir temp;
+  const std::filesystem::path path = temp / std::string(255, 'n');
+  OutputFile file(path, 3, false);
+  file.write_at(random_bytes(3, 50), 0);
+  finish(file, false, kMtimeNs, 0644);
+  EXPECT_EQ(read_file(path), random_bytes(3, 50));
+}
+
+TEST(OutputFile, ShortensALongPartNameBeforeACharacterThatWouldNotFit) {
+  const TempDir temp;
+  std::string name = "a";
+  for (int i = 0; i < 84; ++i) {
+    name += "\u20ac";  // 3 bytes in UTF-8
+  }
+  const OutputFile file(temp / name, 1, false);
+  std::vector<std::string> parts;
+  for (const auto& item : std::filesystem::directory_iterator(temp.path())) {
+    parts.push_back(item.path().filename().string());
+  }
+  ASSERT_EQ(parts.size(), 1U);
+  // 234 bytes fit; the character at bytes 232 to 234 does not, so the name keeps 232.
+  const std::string stem = name.substr(0, 232);
+  EXPECT_EQ(parts[0].size(), 1 + stem.size() + 7 + kPartSuffix.size());
+  EXPECT_TRUE(parts[0].starts_with("." + stem + ".")) << parts[0];
+  EXPECT_TRUE(parts[0].ends_with(kPartSuffix));
+}
+
 TEST(OutputFile, ExistingDestinationIsNotReplacedWithoutOverwrite) {
   const TempDir temp;
   const std::filesystem::path path = temp / "out";
