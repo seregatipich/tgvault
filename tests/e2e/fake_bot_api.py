@@ -5,6 +5,8 @@ relies on: the 50 MB upload and 20 MiB getFile limits of api.telegram.org,
 absolute file paths of a ``--local`` server, ``pinned_message`` in getChat,
 HTTP Range downloads and Telegram's JSON error replies. It runs on its own
 event-loop thread, so tests can inspect it while the tgvault binary talks to it.
+A request whose client hangs up is dropped, so an upload cut short never
+becomes a message.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import json
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -108,6 +111,10 @@ class FakeBotApi:
         self.upload_delay = 0.0
         self.in_flight = 0
         self.max_in_flight = 0
+        # Calls of a method, or "download" for file downloads, that still go through; once a
+        # name has used them up, its requests hang until their client hangs up.
+        self.passes: dict[str, int] = {}
+        self.hanging: Counter[str] = Counter()
         self.range_requests = 0
         self.downloaded_bytes = 0
         self.updates: list[dict[str, Any]] = []
@@ -162,7 +169,7 @@ class FakeBotApi:
         app = web.Application(client_max_size=LOCAL_UPLOAD_LIMIT + (1 << 20))
         app.router.add_post("/bot{token}/{method}", self._api)
         app.router.add_get("/file/bot{token}/{path:.+}", self._download)
-        self._runner = web.AppRunner(app)
+        self._runner = web.AppRunner(app, handler_cancellation=True)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0)
         await site.start()
@@ -175,6 +182,7 @@ class FakeBotApi:
         form = await request.post()
         try:
             self._admit(request.match_info["token"], method, form)
+            await self._gate(method)
             if method == "sendDocument":
                 self.in_flight += 1
                 self.max_in_flight = max(self.max_in_flight, self.in_flight)
@@ -185,6 +193,11 @@ class FakeBotApi:
             return self._handlers.get(method, _unknown_method)(form)
         except _ReplyError as reply:
             return reply.response
+        finally:
+            # aiohttp closes the uploaded files of the requests it answers, not of a dropped one.
+            for value in form.values():
+                if isinstance(value, web.FileField):
+                    value.file.close()
 
     def _admit(self, token: str, method: str, form: Form) -> None:
         """Answer like Telegram does before a method runs: auth, injected faults, chat lookup."""
@@ -207,6 +220,7 @@ class FakeBotApi:
         file_id = request.match_info["path"].removeprefix("documents/").removesuffix(".bin")
         if request.match_info["token"] != TOKEN or self.local_dir is not None or file_id not in self.files:
             return web.Response(status=404)
+        await self._gate("download")
         content = self.files[file_id]
         header = request.headers.get("Range")
         if header is None:
@@ -227,6 +241,20 @@ class FakeBotApi:
             body=body,
             headers={"Content-Range": f"bytes {first}-{last}/{len(content)}"},
         )
+
+    async def _gate(self, name: str) -> None:
+        """Let the request through while ``name`` has passes left; otherwise hang until it is cancelled."""
+        left = self.passes.get(name)
+        if left is None:
+            return
+        if left > 0:
+            self.passes[name] = left - 1
+            return
+        self.hanging[name] += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.hanging[name] -= 1
 
     def _send_document(self, form: Form) -> web.Response:
         file_name, content = self._attachment(form, form.get("document"))

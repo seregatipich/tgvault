@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import random
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,11 +16,12 @@ import pytest
 from .fake_bot_api import PASSPHRASE, FakeBotApi, env_for
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("TGVAULT_BIN", ROOT / "build" / "release" / "tgvault"))
 COMMAND_TIMEOUT = 600
+WAIT_TIMEOUT = 60
 LOCAL_SERVER_DIR = Path("/var/lib/telegram-bot-api")
 LS_HEADER = f"{'SIZE':>10}  {'MODIFIED (UTC)':<19}  NAME"
 
@@ -57,12 +60,6 @@ class Vault:
 
         ``fd_limit`` caps the open descriptors of the process (soft and hard limit).
         """
-        full: dict[str, str] = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.work)} | self.env
-        for key, value in (env or {}).items():
-            if value is None:
-                full.pop(key, None)
-            else:
-                full[key] = value
         command = [str(BINARY), *args]
         if fd_limit is not None:
             command = ["sh", "-c", f'ulimit -n {fd_limit} && exec "$0" "$@"', *command]
@@ -72,10 +69,44 @@ class Vault:
             text=True,
             stdin=subprocess.DEVNULL,
             cwd=cwd or self.work,
-            env=full,
+            env=self.environment(env),
             timeout=COMMAND_TIMEOUT,
             check=False,
         )
+
+    @contextlib.contextmanager
+    def start(
+        self, *args: str, env: dict[str, str | None] | None = None, cwd: Path | None = None
+    ) -> Iterator[subprocess.Popen[str]]:
+        """Run ``tgvault ARGS`` in the background with its output piped, for signal tests.
+
+        The process is killed if it is still running when the block ends.
+        """
+        process = subprocess.Popen(  # noqa: S603
+            [str(BINARY), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd or self.work,
+            env=self.environment(env),
+        )
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def environment(self, env: dict[str, str | None] | None = None) -> dict[str, str]:
+        """The sandbox environment with ``env`` applied; a ``None`` value removes that variable."""
+        full: dict[str, str] = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.work)} | self.env
+        for key, value in (env or {}).items():
+            if value is None:
+                full.pop(key, None)
+            else:
+                full[key] = value
+        return full
 
     def ok(
         self,
@@ -153,6 +184,16 @@ def write_file(path: Path, content: bytes, mtime: int = 1_700_000_000, mode: int
     path.chmod(mode)
     os.utime(path, (mtime, mtime))
     return path
+
+
+def wait_until(condition: Callable[[], bool], timeout: float = WAIT_TIMEOUT) -> None:
+    """Poll ``condition`` until it holds; fail the test after ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            message = f"condition not met within {timeout} s"
+            raise AssertionError(message)
+        time.sleep(0.01)
 
 
 def ls_names(stdout: str) -> list[str]:
