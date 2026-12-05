@@ -169,6 +169,9 @@ int run(const Command& command, const Settings& settings, std::stop_token stop) 
     return 0;
   }
   const std::unique_ptr<Vault> vault = Vault::open(transport, passphrase, settings.engine, &cache, stop);
+  if (!vault->warning().empty()) {
+    std::cerr << "tgvault: warning: " << vault->warning() << "\n";
+  }
   if (command.name == "ls") {
     return list(*vault, command);
   }

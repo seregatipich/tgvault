@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -214,6 +215,16 @@ class FakeTransport final : public Transport {
   void overwrite(std::int64_t message_id, ByteView data) {
     const std::scoped_lock lock(mutex_);
     messages_.at(message_id).file_id = add_file(data);
+  }
+
+  /// Makes `message_id` show the existing file `file_id` again, like an edit back to an earlier
+  /// upload, or Telegram serving a stale view of an edited message.
+  void point_at(std::int64_t message_id, const std::string& file_id) {
+    const std::scoped_lock lock(mutex_);
+    if (!files_.contains(file_id)) {
+      throw std::invalid_argument("no file " + file_id);
+    }
+    messages_.at(message_id).file_id = file_id;
   }
 
   /// Every message still in the chat, by id, with the current content of its file.

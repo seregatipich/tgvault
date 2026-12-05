@@ -8,7 +8,7 @@ import stat
 import time
 from typing import TYPE_CHECKING
 
-from .conftest import Vault, human, random_bytes, write_file
+from .conftest import LS_HEADER, Vault, human, ls_names, random_bytes, write_file
 from .fake_bot_api import CHAT_ID, TOKEN, Fault
 
 if TYPE_CHECKING:
@@ -16,16 +16,10 @@ if TYPE_CHECKING:
 
 MTIME = 1_700_000_000
 SIZE = r"\d+(?:\.\d)? (?:B|KiB|MiB|GiB|TiB)"
-LS_HEADER = f"{'SIZE':>10}  {'MODIFIED (UTC)':<19}  NAME"
 
 
 def ls_row(size: int, name: str, mtime: int = MTIME) -> str:
     return f"{human(size):>10}  {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(mtime))}  {name}"
-
-
-def ls_names(stdout: str) -> list[str]:
-    """Names from `ls` rows: the NAME column starts after the fixed-width SIZE and MODIFIED columns."""
-    return [line[len(LS_HEADER) - len("NAME") :] for line in stdout.splitlines()[1:-1]]
 
 
 def sent_documents(vault: Vault) -> int:

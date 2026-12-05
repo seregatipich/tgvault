@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 
@@ -223,6 +224,95 @@ TEST(CatalogCache, StoreIntoAnUncreatableDirectoryIsHarmless) {
   const CatalogCache cache(temp / "file" / "vault");
   EXPECT_NO_THROW(cache.store("id", random_bytes(10, 22)));
   EXPECT_EQ(cache.load("id"), std::nullopt);
+}
+
+// Root marks.
+
+constexpr std::string_view kVaultId = "00112233445566778899aabbccddeeff";
+
+std::filesystem::path mark_path(const std::filesystem::path& dir) {
+  return dir / (std::string(kVaultId) + ".mark");
+}
+
+TEST(RootMarks, StoreThenLoadRoundTrips) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  cache.store_mark(kVaultId, {.generation = 5, .file_unique_id = "AgADroot_-1"});
+  EXPECT_EQ(cache.load_mark(kVaultId), (RootMark{5, "AgADroot_-1"}));
+}
+
+TEST(RootMarks, AVaultWithoutAMarkLoadsNothing) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  EXPECT_EQ(cache.load_mark(kVaultId), std::nullopt);
+}
+
+TEST(RootMarks, NeverMoveBackToALowerGeneration) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  cache.store_mark(kVaultId, {5, "five"});
+  cache.store_mark(kVaultId, {4, "four"});
+  EXPECT_EQ(cache.load_mark(kVaultId), (RootMark{5, "five"}));
+}
+
+TEST(RootMarks, AnotherRootOfTheSameOrAHigherGenerationReplacesTheMark) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  cache.store_mark(kVaultId, {5, "five"});
+  cache.store_mark(kVaultId, {5, "other"});
+  EXPECT_EQ(cache.load_mark(kVaultId), (RootMark{5, "other"}));
+  cache.store_mark(kVaultId, {6, "six"});
+  EXPECT_EQ(cache.load_mark(kVaultId), (RootMark{6, "six"}));
+}
+
+TEST(RootMarks, AreKeptPerVault) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  cache.store_mark("aa", {1, "first"});
+  cache.store_mark("bb", {7, "second"});
+  EXPECT_EQ(cache.load_mark("aa"), (RootMark{1, "first"}));
+  EXPECT_EQ(cache.load_mark("bb"), (RootMark{7, "second"}));
+}
+
+TEST(RootMarks, MalformedMarksLoadNothingAndAreReplaced) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  for (const std::string_view text : {"", "5", "5 u", "5 \n", " 5 u\n", "x u\n", "-1 u\n", "5x u\n", "5 u/v\n",
+                                      "5 u\nmore\n", "18446744073709551616 u\n"}) {
+    SCOPED_TRACE(text);
+    write_file(mark_path(cache.dir()), as_bytes(text));
+    EXPECT_EQ(cache.load_mark(kVaultId), std::nullopt);
+  }
+  cache.store_mark(kVaultId, {1, "fresh"});
+  EXPECT_EQ(cache.load_mark(kVaultId), (RootMark{1, "fresh"}));
+}
+
+TEST(RootMarks, UnsafeIdsStoreNothing) {
+  const TempDir temp;
+  const CatalogCache cache(temp / "vault");
+  cache.store_mark("../escape", {1, "root"});
+  cache.store_mark(kVaultId, {1, "not/safe"});
+  EXPECT_EQ(cache.load_mark("../escape"), std::nullopt);
+  EXPECT_EQ(cache.load_mark(kVaultId), std::nullopt);
+  EXPECT_FALSE(std::filesystem::exists(temp / "escape.mark"));
+}
+
+TEST(RootMarks, ArePrivateAndSurviveRetain) {
+  const TempDir temp;
+  const std::filesystem::path dir = temp / "vault";
+  const CatalogCache cache(dir);
+  cache.store_mark(kVaultId, {3, "root"});
+  cache.store("a", random_bytes(10, 23));
+  cache.retain({});
+  EXPECT_EQ(names_in(dir), (std::vector<std::string>{mark_path(dir).filename().string()}));
+  EXPECT_EQ(permissions_of(mark_path(dir)), 0600U);
+  EXPECT_EQ(cache.load_mark(kVaultId), (RootMark{3, "root"}));
+}
+
+TEST(RootMarks, AnEmptyDirectoryPathDisablesThem) {
+  const CatalogCache cache{std::filesystem::path()};
+  cache.store_mark(kVaultId, {1, "root"});
+  EXPECT_EQ(cache.load_mark(kVaultId), std::nullopt);
 }
 
 }  // namespace

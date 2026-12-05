@@ -1,8 +1,11 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <type_traits>
 
 #include <tgvault/concurrency.hpp>
 #include <tgvault/errors.hpp>
+#include <tgvault/pacer.hpp>
 #include <tgvault/vault.hpp>
 
 namespace tgvault {
@@ -15,24 +18,83 @@ constexpr std::string_view kRootCaption =
 constexpr std::size_t kTailLimit = std::size_t{512} << 10U;
 /// More segments than this trigger a compaction into as few as possible.
 constexpr std::size_t kMaxSegments = 16;
+/// Pauses before the pinned root is read again while it is older than a root already seen:
+/// Telegram may serve a stale pinned message for a moment after an edit. An older root that
+/// outlasts them is a rollback.
+constexpr std::array<std::chrono::milliseconds, 3> kStaleRootPauses{
+    std::chrono::milliseconds{250}, std::chrono::milliseconds{500}, std::chrono::milliseconds{1000}};
 
 std::int64_t unix_now() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-/// A catalog document from the cache, or downloaded (and then cached).
-Bytes fetch_cached(Transport& transport, const CatalogCache* cache, const std::string& file_id,
-                   const std::string& file_unique_id, std::uint64_t size, std::stop_token stop) {
-  if (cache != nullptr) {
-    if (std::optional<Bytes> cached = cache->load(file_unique_id); cached && cached->size() == size) {
-      return std::move(*cached);
+/// Opens a catalog document with `open`, which throws IntegrityError for bytes it rejects. The
+/// cached copy is tried first; when it is missing or rejected, Telegram's copy decides, and the
+/// cache keeps it once it opens.
+template <class Open>
+std::invoke_result_t<const Open&, ByteView> open_document(Transport& transport, const CatalogCache* cache,
+                                                          const std::string& file_id, const std::string& file_unique_id,
+                                                          std::uint64_t size, std::stop_token stop, const Open& open) {
+  std::optional<Bytes> cached = cache != nullptr ? cache->load(file_unique_id) : std::nullopt;
+  if (cached && cached->size() == size) {
+    try {
+      return open(*cached);
+    } catch (const IntegrityError&) {
+      // A damaged cache entry must not pass for a wrong passphrase or damaged data.
+      const Bytes fresh = transport.fetch(file_id, size, 0, size, stop);
+      if (fresh == *cached) {
+        throw;
+      }
+      auto opened = open(fresh);
+      cache->store(file_unique_id, fresh);
+      return opened;
     }
   }
-  Bytes data = transport.fetch(file_id, size, 0, size, stop);
+  const Bytes data = transport.fetch(file_id, size, 0, size, stop);
+  auto opened = open(data);
   if (cache != nullptr) {
     cache->store(file_unique_id, data);
   }
-  return data;
+  return opened;
+}
+
+/// The chat's pinned message, which must be a vault root.
+Document pinned_root(Transport& transport, std::stop_token stop) {
+  std::optional<Document> pinned = transport.pinned_document(stop);
+  if (!pinned) {
+    throw VaultError("this chat has no vault: run `tgvault init` first, or pin the vault root again");
+  }
+  if (pinned->file_name != kRootFileName) {
+    throw VaultError(
+        "the chat's latest pinned message is not the vault root: unpin newer messages, or run `tgvault init` "
+        "for a new vault");
+  }
+  return std::move(*pinned);
+}
+
+/// Calls `read` again after each pause of kStaleRootPauses while `stale` holds for what it read.
+/// @return What was read last.
+template <class Root, class Read, class Stale>
+Root reread_while_stale(Root root, const Read& read, const Stale& stale, std::stop_token stop) {
+  for (const std::chrono::milliseconds pause : kStaleRootPauses) {
+    if (!stale(root)) {
+      break;
+    }
+    sleep_for(pause, stop);
+    root = read();
+  }
+  return root;
+}
+
+VaultError rollback_error(std::uint64_t seen, std::uint64_t pinned, const CatalogCache* cache) {
+  std::string message = "the vault root went back from generation " + std::to_string(seen) + " to " +
+                        std::to_string(pinned) +
+                        ": an older copy of it was pinned or written back, or another tgvault process overwrote "
+                        "newer changes; nothing was changed";
+  if (cache != nullptr) {
+    message += ". If the older catalog is what you want, delete " + cache->dir().string() + " and retry";
+  }
+  return VaultError{message};
 }
 
 std::vector<std::int64_t> message_ids(const std::vector<SegmentRef>& segments) {
@@ -100,58 +162,57 @@ std::unique_ptr<Vault> Vault::create(Transport& transport, std::string_view pass
 
 std::unique_ptr<Vault> Vault::open(Transport& transport, std::string_view passphrase, const EngineOptions& options,
                                    const CatalogCache* cache, std::stop_token stop) {
-  const std::optional<Document> pinned = transport.pinned_document(stop);
-  if (!pinned) {
-    throw VaultError("this chat has no vault: run `tgvault init` first, or pin the vault root again");
-  }
-  if (pinned->file_name != kRootFileName) {
-    throw VaultError(
-        "the chat's latest pinned message is not the vault root: unpin newer messages, or run `tgvault init` "
-        "for a new vault");
-  }
-  const Bytes root = fetch_cached(transport, cache, pinned->file_id, pinned->file_unique_id, pinned->size, stop);
-  try {
-    return open_copy(transport, passphrase, options, cache, *pinned, root, stop);
-  } catch (const IntegrityError&) {
-    // A damaged cache entry must not pass for a wrong passphrase or a damaged root: Telegram's copy decides.
-    if (cache == nullptr) {
-      throw;
+  Document doc = pinned_root(transport, stop);
+  std::pair<std::unique_ptr<Vault>, RootData> unlocked =
+      open_document(transport, cache, doc.file_id, doc.file_unique_id, doc.size, stop, [&](ByteView bytes) {
+        std::unique_ptr<Vault> vault = unlock(transport, passphrase, options, cache, bytes);
+        RootData data = open_root(vault->keys_, bytes);
+        return std::pair(std::move(vault), std::move(data));
+      });
+  std::unique_ptr<Vault> vault = std::move(unlocked.first);
+  PinnedRoot pinned{std::move(doc), std::move(unlocked.second)};
+  if (const std::optional<RootMark> mark =
+          cache != nullptr ? cache->load_mark(to_hex(pinned.data.vault_id)) : std::nullopt) {
+    pinned = reread_while_stale(
+        std::move(pinned),
+        [&] {
+          Document next = pinned_root(transport, stop);
+          RootData data = vault->read_root(next, stop);
+          return PinnedRoot{std::move(next), std::move(data)};
+        },
+        [&](const PinnedRoot& root) { return root.data.generation < mark->generation; }, stop);
+    if (pinned.data.generation < mark->generation) {
+      throw rollback_error(mark->generation, pinned.data.generation, cache);
     }
-    const Bytes fresh = transport.fetch(pinned->file_id, pinned->size, 0, pinned->size, stop);
-    if (fresh == root) {
-      throw;
+    if (pinned.data.generation == mark->generation && pinned.doc.file_unique_id != mark->file_unique_id) {
+      vault->warning_ = "the vault root of generation " + std::to_string(mark->generation) +
+                        " is not the one this computer saw: two tgvault processes changed the vault at the same "
+                        "time and one change was lost; check `tgvault ls`";
     }
-    cache->store(pinned->file_unique_id, fresh);
-    return open_copy(transport, passphrase, options, cache, *pinned, fresh, stop);
   }
-}
-
-std::unique_ptr<Vault> Vault::open_copy(Transport& transport, std::string_view passphrase, const EngineOptions& options,
-                                        const CatalogCache* cache, const Document& pinned, ByteView root,
-                                        std::stop_token stop) {
-  const RootHeader header = read_root_header(root);
-  std::unique_ptr<Vault> vault(new Vault(transport, VaultKeys(passphrase, header.salt, header.log_n), options, cache));
-  vault->load(pinned, root, stop);
+  vault->install(std::move(pinned), stop);
   vault->check_options();
   return vault;
 }
 
-void Vault::load(const Document& pinned, ByteView root_bytes, std::stop_token stop) {
-  RootData root = open_root(keys_, root_bytes);
-  std::vector<Bytes> fragments(root.segments.size());
-  parallel_for(root.segments.size(), options_.downloads, stop, [&](std::size_t i) {
-    const SegmentRef& ref = root.segments[i];
-    const Bytes sealed = fetch_cached(*transport_, cache_, ref.file_id, ref.file_unique_id, ref.size, stop);
-    try {
-      fragments[i] = open_segment(keys_, root.vault_id, ref.seq, sealed);
-    } catch (const IntegrityError&) {
-      // A damaged cache entry: fetch it again before giving up.
-      const Bytes fresh = transport_->fetch(ref.file_id, ref.size, 0, ref.size, stop);
-      fragments[i] = open_segment(keys_, root.vault_id, ref.seq, fresh);
-      if (cache_ != nullptr) {
-        cache_->store(ref.file_unique_id, fresh);
-      }
-    }
+std::unique_ptr<Vault> Vault::unlock(Transport& transport, std::string_view passphrase, const EngineOptions& options,
+                                     const CatalogCache* cache, ByteView root) {
+  const RootHeader header = read_root_header(root);
+  return std::unique_ptr<Vault>(new Vault(transport, VaultKeys(passphrase, header.salt, header.log_n), options, cache));
+}
+
+RootData Vault::read_root(const Document& doc, std::stop_token stop) const {
+  return open_document(*transport_, cache_, doc.file_id, doc.file_unique_id, doc.size, stop,
+                       [&](ByteView bytes) { return open_root(keys_, bytes); });
+}
+
+void Vault::install(PinnedRoot root, std::stop_token stop) {
+  const RootData& data = root.data;
+  std::vector<Bytes> fragments(data.segments.size());
+  parallel_for(data.segments.size(), options_.downloads, stop, [&](std::size_t i) {
+    const SegmentRef& ref = data.segments[i];
+    fragments[i] = open_document(*transport_, cache_, ref.file_id, ref.file_unique_id, ref.size, stop,
+                                 [&](ByteView sealed) { return open_segment(keys_, data.vault_id, ref.seq, sealed); });
   });
   Bytes stream;
   for (Bytes& fragment : fragments) {
@@ -160,35 +221,67 @@ void Vault::load(const Document& pinned, ByteView root_bytes, std::stop_token st
   }
   State state;
   apply_stream(state, stream);
-  state.apply(root.tail);
+  state.apply(data.tail);
   {
     const std::scoped_lock lock(state_mutex_);
     state_ = std::move(state);
   }
-  root_ = std::move(root);
-  root_doc_ = pinned;
+  root_ = std::move(root.data);
+  root_doc_ = std::move(root.doc);
   if (cache_ != nullptr) {
     std::vector<std::string> keep;
     keep.reserve(root_.segments.size() + 1);
-    keep.push_back(pinned.file_unique_id);
+    keep.push_back(root_doc_.file_unique_id);
     for (const SegmentRef& ref : root_.segments) {
       keep.push_back(ref.file_unique_id);
     }
     cache_->retain(keep);
   }
+  record_mark();
+}
+
+void Vault::record_mark() const {
+  if (cache_ != nullptr) {
+    cache_->store_mark(to_hex(root_.vault_id), {root_.generation, root_doc_.file_unique_id});
+  }
 }
 
 void Vault::refresh(std::stop_token stop) {
-  const std::optional<Document> pinned = transport_->pinned_document(stop);
-  if (!pinned || pinned->message_id != root_doc_.message_id || pinned->file_name != kRootFileName) {
-    throw VaultError("the vault root (message " + std::to_string(root_doc_.message_id) +
-                     ") is no longer the chat's latest pinned message; pin it again and retry");
-  }
-  if (pinned->file_unique_id == root_doc_.file_unique_id) {
+  // Nothing while the pinned root is this vault's own.
+  const auto read = [&]() -> std::optional<PinnedRoot> {
+    std::optional<Document> doc = transport_->pinned_document(stop);
+    if (!doc || doc->message_id != root_doc_.message_id || doc->file_name != kRootFileName) {
+      throw VaultError("the vault root (message " + std::to_string(root_doc_.message_id) +
+                       ") is no longer the chat's latest pinned message; pin it again and retry");
+    }
+    if (doc->file_unique_id == root_doc_.file_unique_id) {
+      return std::nullopt;
+    }
+    RootData data = read_root(*doc, stop);
+    return PinnedRoot{std::move(*doc), std::move(data)};
+  };
+  std::optional<PinnedRoot> pinned = reread_while_stale(
+      read(), read,
+      [&](const std::optional<PinnedRoot>& root) { return root && root->data.generation < root_.generation; }, stop);
+  if (!pinned) {
     return;
   }
-  const Bytes root = fetch_cached(*transport_, cache_, pinned->file_id, pinned->file_unique_id, pinned->size, stop);
-  load(*pinned, root, stop);
+  if (pinned->data.generation < root_.generation) {
+    throw rollback_error(root_.generation, pinned->data.generation, cache_);
+  }
+  if (pinned->data.generation == root_.generation) {
+    // Two writers committed on top of the same root and the later edit replaced the earlier one.
+    // The survivor becomes the mark, so that the next run does not report the loss again.
+    if (cache_ != nullptr) {
+      cache_->store_mark(to_hex(pinned->data.vault_id), {pinned->data.generation, pinned->doc.file_unique_id});
+    }
+    throw VaultError(
+        "another tgvault process changed this vault at the same time and one of the two changes was "
+        "lost (two different roots of generation " +
+        std::to_string(root_.generation) +
+        "); nothing more was committed: check `tgvault ls` and run the command again");
+  }
+  install(std::move(*pinned), stop);
 }
 
 bool Vault::has_chunk(const ChunkId& id) const {
@@ -290,6 +383,7 @@ void Vault::commit(Delta delta, const CommitChecks& checks, std::stop_token stop
     state_.apply(delta);
   }
   root_ = std::move(next);
+  record_mark();
   delete_quietly(*transport_, message_ids(superseded));
 }
 

@@ -74,6 +74,13 @@ struct CommitChecks {
 /// bytes, which several threads upload at once. The catalog of chunks and files lives in the
 /// pinned root document and in segment documents it references; every change is committed by
 /// editing the root in place. The object is not thread-safe; its operations use threads inside.
+///
+/// Every commit increments the root's generation, and a vault never goes back: a pinned root
+/// older than one already seen (by this object, or by this computer per the cache's root mark)
+/// is read again for a moment, since Telegram may serve a stale pinned message just after an
+/// edit, and then refused. The Bot API cannot edit a message conditionally, so two writers in
+/// different places can still commit on top of the same root; the later edit wins, and the
+/// loss shows as two roots of one generation, which this object reports when it sees it.
 class Vault {
  public:
   /// Settings fixed at creation.
@@ -88,7 +95,8 @@ class Vault {
                                        const EngineOptions& options, const CatalogCache* cache, std::stop_token stop);
 
   /// Opens the vault whose root is the chat's pinned message. Throws VaultError when there is
-  /// none, IntegrityError for a wrong passphrase or damaged catalog.
+  /// none or it is older than the cache's root mark, IntegrityError for a wrong passphrase or
+  /// damaged catalog. Records the root as the cache's mark.
   static std::unique_ptr<Vault> open(Transport& transport, std::string_view passphrase, const EngineOptions& options,
                                      const CatalogCache* cache, std::stop_token stop);
 
@@ -99,6 +107,11 @@ class Vault {
   ~Vault() = default;
 
   [[nodiscard]] const State& state() const noexcept { return state_; }
+
+  /// A problem `open` found that did not stop it, for the user to see; empty when there is none.
+  /// Set when the root of the cache mark's generation was replaced by another root of that
+  /// generation: two writers committed at the same time and one change was lost.
+  [[nodiscard]] const std::string& warning() const noexcept { return warning_; }
 
   /// Stores files (see scan_paths). Unchanged files (same name, size and mtime) are skipped
   /// without reading them; a changed one needs `replace`, else nothing is uploaded and
@@ -116,7 +129,9 @@ class Vault {
   /// Commits `delta`: re-reads the root if another writer changed it (renumbering the delta's
   /// packs), checks `checks`, folds the delta into the root, and edits the root in place.
   /// `before_root_write` runs just before the edit is sent; after that point the outcome of a
-  /// failure is unknown and the delta's packs must not be deleted.
+  /// failure is unknown and the delta's packs must not be deleted. Throws VaultError, changing
+  /// nothing, when the pinned root is older than this object's, or is another root of the same
+  /// generation (a concurrent writer's commit replaced one of this object's or one it read).
   void commit(Delta delta, const CommitChecks& checks, std::stop_token stop,
               const std::function<void()>& before_root_write = {});
 
@@ -131,14 +146,23 @@ class Vault {
  private:
   Vault(Transport& transport, VaultKeys keys, const EngineOptions& options, const CatalogCache* cache);
 
-  /// Opens the vault from `root`, one copy of the pinned root document `pinned`. Throws
-  /// IntegrityError when it is not a root, the passphrase is wrong or the catalog is damaged.
-  static std::unique_ptr<Vault> open_copy(Transport& transport, std::string_view passphrase,
-                                          const EngineOptions& options, const CatalogCache* cache,
-                                          const Document& pinned, ByteView root, std::stop_token stop);
+  /// A root document and what it holds.
+  struct PinnedRoot {
+    Document doc;
+    RootData data;
+  };
 
-  void load(const Document& pinned, ByteView root_bytes, std::stop_token stop);
+  /// A vault with the keys of `root`, a root document; throws IntegrityError when it is none.
+  static std::unique_ptr<Vault> unlock(Transport& transport, std::string_view passphrase, const EngineOptions& options,
+                                       const CatalogCache* cache, ByteView root);
+  /// Downloads (or reads from the cache) and opens the root document `doc`.
+  [[nodiscard]] RootData read_root(const Document& doc, std::stop_token stop) const;
+  /// Loads the segments of `root`, then makes it this vault's root and catalog.
+  void install(PinnedRoot root, std::stop_token stop);
+  /// Brings the root up to the chat's pinned one; see commit() for the errors.
   void refresh(std::stop_token stop);
+  /// Records the current root as the cache's root mark.
+  void record_mark() const;
   /// Seals `stream` into segment documents appended to `root.segments`; deletes them on failure.
   std::vector<SegmentRef> write_segments(RootData& root, ByteView stream, std::stop_token stop);
   [[nodiscard]] std::size_t fragment_size() const;
@@ -153,6 +177,7 @@ class Vault {
   RootData root_;
   Document root_doc_;
   State state_;
+  std::string warning_;
 };
 
 }  // namespace tgvault

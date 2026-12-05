@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("TGVAULT_BIN", ROOT / "build" / "release" / "tgvault"))
 COMMAND_TIMEOUT = 600
 LOCAL_SERVER_DIR = Path("/var/lib/telegram-bot-api")
+LS_HEADER = f"{'SIZE':>10}  {'MODIFIED (UTC)':<19}  NAME"
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -138,6 +139,11 @@ def write_file(path: Path, content: bytes, mtime: int = 1_700_000_000, mode: int
     path.chmod(mode)
     os.utime(path, (mtime, mtime))
     return path
+
+
+def ls_names(stdout: str) -> list[str]:
+    """Names from `ls` rows: the NAME column starts after the fixed-width SIZE and MODIFIED columns."""
+    return [line[len(LS_HEADER) - len("NAME") :] for line in stdout.splitlines()[1:-1]]
 
 
 def human(size: int) -> str:

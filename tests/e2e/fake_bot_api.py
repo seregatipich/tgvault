@@ -154,6 +154,10 @@ class FakeBotApi:
         """Replace the bytes behind a message's document, as corruption would."""
         self.files[self.messages[message_id].file_id] = content
 
+    def replace_document(self, message_id: int, content: bytes) -> None:
+        """Give a message's document new bytes under a new file id, as an edit by another client would."""
+        self.messages[message_id].file_id = self._new_file(content)
+
     async def _serve(self) -> str:
         app = web.Application(client_max_size=LOCAL_UPLOAD_LIMIT + (1 << 20))
         app.router.add_post("/bot{token}/{method}", self._api)
