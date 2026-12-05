@@ -1,0 +1,60 @@
+# Every check family that applies to portable C++ is on and every warning is an error.
+# Each exclusion below names the reason it does not fit this code base.
+Checks: >
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-magic-numbers,
+  -cppcoreguidelines-pro-type-vararg,
+  -modernize-use-trailing-return-type,
+  -readability-identifier-length,
+  -misc-include-cleaner
+# bugprone-easily-swappable-parameters: (offset, length) and (size, count) pairs are inherent to byte APIs.
+# *-magic-numbers: format constants are named where they matter; byte layouts and test data read better inline.
+# cppcoreguidelines-pro-type-vararg: libcurl's curl_easy_setopt and curl_mime API are C varargs by design.
+# modernize-use-trailing-return-type: a style choice the code base does not make.
+# readability-identifier-length: i, n, id and fd are the clearest names in their scopes.
+# misc-include-cleaner: clang-tidy 18 maps libstdc++ internals and nlohmann's umbrella header wrongly.
+# performance-unnecessary-value-param allows std::stop_token: a shared-state handle designed to be
+# passed by value, as std::jthread and std::stop_callback take it.
+# Cognitive complexity ignores macros: each gtest assertion expands to branches that a reader never sees.
+# Naming: constexpr and namespace-scope constants take a k prefix; function-local static and
+# thread_local objects (cached per-thread handles) are named like variables, so no StaticConstant style.
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/(src|tests)/.*'
+FormatStyle: file
+CheckOptions:
+  - { key: readability-identifier-naming.NamespaceCase, value: lower_case }
+  - { key: readability-identifier-naming.ClassCase, value: CamelCase }
+  - { key: readability-identifier-naming.StructCase, value: CamelCase }
+  - { key: readability-identifier-naming.EnumCase, value: CamelCase }
+  - { key: readability-identifier-naming.EnumConstantCase, value: CamelCase }
+  - { key: readability-identifier-naming.EnumConstantPrefix, value: k }
+  - { key: readability-identifier-naming.FunctionCase, value: lower_case }
+  - { key: readability-identifier-naming.MethodCase, value: lower_case }
+  - { key: readability-identifier-naming.VariableCase, value: lower_case }
+  - { key: readability-identifier-naming.ParameterCase, value: lower_case }
+  - { key: readability-identifier-naming.PrivateMemberCase, value: lower_case }
+  - { key: readability-identifier-naming.PrivateMemberSuffix, value: _ }
+  - { key: readability-identifier-naming.ProtectedMemberCase, value: lower_case }
+  - { key: readability-identifier-naming.ProtectedMemberSuffix, value: _ }
+  - { key: readability-identifier-naming.ConstexprVariableCase, value: CamelCase }
+  - { key: readability-identifier-naming.ConstexprVariablePrefix, value: k }
+  - { key: readability-identifier-naming.GlobalConstantCase, value: CamelCase }
+  - { key: readability-identifier-naming.GlobalConstantPrefix, value: k }
+  - { key: readability-identifier-naming.TemplateParameterCase, value: CamelCase }
+  - { key: misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic, value: true }
+  - { key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor, value: true }
+  - { key: readability-function-cognitive-complexity.Threshold, value: 25 }
+  - { key: readability-function-cognitive-complexity.IgnoreMacros, value: true }
+  - { key: readability-implicit-bool-conversion.AllowPointerConditions, value: true }
+  - { key: performance-unnecessary-value-param.AllowedTypes, value: 'std::stop_token' }
