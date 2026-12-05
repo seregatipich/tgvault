@@ -230,6 +230,24 @@ TEST(Destination, DirectoryFailsEvenWithOverwrite) {
   EXPECT_TRUE(std::filesystem::is_directory(bench.out("a")));
 }
 
+TEST(Destination, AFileUnderAnotherFailsBeforeAnythingIsCreated) {
+  Bench bench;
+  bench.store({{"x", random_bytes(5'000, 30)}, {"y", random_bytes(5'000, 31)}});
+  bench.chat().reset_counters();
+  const std::string expected = "'x' and 'y' cannot both be restored: " + bench.out("d/a").string() +
+                               " would have to be both a file and a directory; remove one of them with `tgvault rm`";
+  // As a catalog written before such names were refused restores "d/a" and "d/a/b", in either order.
+  const GetTarget file{&bench.entry("x"), bench.out("d/a")};
+  const GetTarget under{&bench.entry("y"), bench.out("d/a/b")};
+  for (const std::vector<GetTarget>& targets : {std::vector{file, under}, std::vector{under, file}}) {
+    TransferProgress progress;
+    EXPECT_EQ(error_of<VaultError>([&] { bench.vault().get(targets, true, progress, {}); }), expected);
+  }
+
+  EXPECT_EQ(bench.chat().calls(Call::kFetch), 0U);
+  EXPECT_TRUE(std::filesystem::is_empty(bench.out_dir()));
+}
+
 TEST(Damage, DamagedPackFailsAuthenticationAndLeavesNoFile) {
   Bench bench;
   bench.store({{"a", random_bytes(20'000, 11)}});

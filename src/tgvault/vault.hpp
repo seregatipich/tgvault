@@ -125,7 +125,8 @@ class Vault {
   /// VaultError names it. Files that fail to read are reported, the rest are stored.
   PutReport put(std::vector<PutFile> files, bool replace, TransferProgress& progress, std::stop_token stop);
 
-  /// Restores files; every destination is checked before anything is downloaded.
+  /// Restores files. Before anything is created or downloaded, every destination is checked:
+  /// none may be a directory, exist without `overwrite`, or lie under another one.
   void get(const std::vector<GetTarget>& targets, bool overwrite, TransferProgress& progress, std::stop_token stop);
 
   /// Removes files; a name ending in '/' removes everything under it. The packs stay in the

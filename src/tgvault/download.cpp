@@ -12,11 +12,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
 #include <semaphore>
 #include <span>
+#include <string>
 #include <sys/resource.h>
 #include <thread>
 #include <unordered_map>
@@ -114,6 +116,25 @@ std::size_t open_outputs_budget() {
   }
   const rlim_t spare = limit.rlim_cur > kReservedFiles ? limit.rlim_cur - kReservedFiles : 0;
   return std::clamp(static_cast<std::size_t>(spare / 2), kMinOpenOutputs, kMaxOpenOutputs);
+}
+
+/// Throws VaultError when the destination of one target is a directory on the way to another's,
+/// as for "d/a" and "d/a/b" from a catalog written before such names were refused.
+void check_layout(const std::vector<GetTarget>& targets) {
+  std::unordered_map<std::string, const FileEntry*> files;
+  for (const GetTarget& target : targets) {
+    files.emplace(target.destination.lexically_normal().string(), target.entry);
+  }
+  for (const GetTarget& target : targets) {
+    for (std::filesystem::path dir = target.destination.lexically_normal().parent_path(); dir.has_relative_path();
+         dir = dir.parent_path()) {
+      if (const auto file = files.find(dir.string()); file != files.end()) {
+        throw VaultError("'" + file->second->name + "' and '" + target.entry->name +
+                         "' cannot both be restored: " + dir.string() +
+                         " would have to be both a file and a directory; remove one of them with " + "`tgvault rm`");
+      }
+    }
+  }
 }
 
 std::vector<PackPlan> plan_restore(const State& state, std::span<const GetTarget> targets,
@@ -251,6 +272,7 @@ class Restorer {
 
 void Vault::get(const std::vector<GetTarget>& targets, bool overwrite, TransferProgress& progress,
                 std::stop_token stop) {
+  check_layout(targets);
   for (const GetTarget& target : targets) {
     check_destination(target.destination, overwrite);
     progress.total += target.entry->size;
