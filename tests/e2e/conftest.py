@@ -1,0 +1,152 @@
+"""Fixtures that run the built ``tgvault`` binary against the in-process fake Bot API."""
+
+from __future__ import annotations
+
+import os
+import random
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+from .fake_bot_api import PASSPHRASE, FakeBotApi, env_for
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = Path(os.environ.get("TGVAULT_BIN", ROOT / "build" / "release" / "tgvault"))
+COMMAND_TIMEOUT = 600
+LOCAL_SERVER_DIR = Path("/var/lib/telegram-bot-api")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "slow: end-to-end test that takes more than ten seconds")
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Skip every e2e test when the binary has not been built."""
+    if BINARY.is_file():
+        return
+    skip = pytest.mark.skip(reason=f"tgvault binary not found at {BINARY}; build it or set TGVAULT_BIN")
+    for item in items:
+        if Path(item.fspath).parent == Path(__file__).parent:
+            item.add_marker(skip)
+
+
+@dataclass
+class Vault:
+    """One test's sandbox: a fake Bot API, a working directory and a cache directory."""
+
+    api: FakeBotApi
+    work: Path
+    cache: Path
+    env: dict[str, str] = field(default_factory=dict)
+
+    def run(
+        self, *args: str, env: dict[str, str | None] | None = None, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``tgvault ARGS``; a ``None`` value in ``env`` removes that variable."""
+        full: dict[str, str] = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.work)} | self.env
+        for key, value in (env or {}).items():
+            if value is None:
+                full.pop(key, None)
+            else:
+                full[key] = value
+        return subprocess.run(  # noqa: S603
+            [str(BINARY), *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            cwd=cwd or self.work,
+            env=full,
+            timeout=COMMAND_TIMEOUT,
+            check=False,
+        )
+
+    def ok(
+        self, *args: str, env: dict[str, str | None] | None = None, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command that must exit 0 with an empty stderr."""
+        result = self.run(*args, env=env, cwd=cwd)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        return result
+
+    def fail(
+        self, *args: str, env: dict[str, str | None] | None = None, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command that must exit 1 with ``tgvault: error:`` on stderr."""
+        result = self.run(*args, env=env, cwd=cwd)
+        assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+        assert result.stderr.startswith("tgvault: error: ")
+        return result
+
+    def pack_documents(self) -> list[tuple[int, bytes]]:
+        """Documents in the chat other than the pinned root, as ``(message_id, bytes)``."""
+        return [
+            (message.message_id, content)
+            for message, content in self.api.documents()
+            if message.message_id not in self.api.pinned
+        ]
+
+
+def _vault(api: FakeBotApi, tmp_path: Path) -> Vault:
+    work = tmp_path / "work"
+    cache = tmp_path / "cache"
+    work.mkdir()
+    env = env_for(api, TGVAULT_CACHE_DIR=str(cache), TGVAULT_PASSPHRASE=PASSPHRASE)
+    return Vault(api=api, work=work, cache=cache, env=env)
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Iterator[Vault]:
+    """Sandbox against a fake api.telegram.org (50 MB uploads, 20 MiB downloads)."""
+    api = FakeBotApi()
+    api.start()
+    yield _vault(api, tmp_path)
+    api.stop()
+
+
+@pytest.fixture
+def local_vault(tmp_path: Path) -> Iterator[Vault]:
+    """Sandbox against a fake ``--local`` Bot API server sharing a directory with the binary."""
+    api = FakeBotApi(local_dir=tmp_path / "bot-api-data", server_dir=LOCAL_SERVER_DIR)
+    api.start()
+    yield _vault(api, tmp_path)
+    api.stop()
+
+
+@pytest.fixture
+def inited(vault: Vault) -> Vault:
+    """A sandbox whose vault is already created."""
+    vault.ok("init")
+    return vault
+
+
+def random_bytes(size: int, seed: int = 0) -> bytes:
+    """Incompressible, reproducible content."""
+    return random.Random(seed).randbytes(size)  # noqa: S311 - test data, not secrets
+
+
+def write_file(path: Path, content: bytes, mtime: int = 1_700_000_000, mode: int = 0o644) -> Path:
+    """Create ``path`` with a fixed mtime (whole seconds) and permission bits."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    path.chmod(mode)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def human(size: int) -> str:
+    """Size the way tgvault prints it."""
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+    raise AssertionError(size)  # pragma: no cover

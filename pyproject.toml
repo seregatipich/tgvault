@@ -1,31 +1,25 @@
+# The tgvault CLI is C++ (see CMakeLists.txt). This project only runs its end-to-end tests,
+# which drive the built binary against a fake Telegram Bot API: uv run pytest
 [project]
-name = "tgvault"
-version = "0.1.0"
-description = "Encrypted file storage in a Telegram chat, split into shards a bot can upload and download"
-readme = "README.md"
+name = "tgvault-e2e"
+version = "2.0.0"
+description = "End-to-end tests of the tgvault CLI against a fake Telegram Bot API"
 authors = [
     { name = "seregatipich", email = "seregatipich@outlook.com" }
 ]
 requires-python = ">=3.12"
-dependencies = [
-    "aiogram>=3.34.0",
-    "aiohttp>=3.12",
-    "cryptography>=51.0.1",
-]
-
-[project.scripts]
-tgvault = "tgvault.cli:main"
-
-[build-system]
-requires = ["uv_build>=0.13.6,<0.14.0"]
-build-backend = "uv_build"
+dependencies = []
 
 [dependency-groups]
 dev = [
+    "aiohttp>=3.12",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+
+[tool.uv]
+package = false
 
 [tool.ruff]
 line-length = 110
@@ -42,7 +36,6 @@ ignore = [
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"src/tgvault/cli.py" = ["T201"] # a CLI prints by design
 "tests/**" = [
     "D",       # test names document the tests
     "S101",    # pytest asserts
@@ -52,6 +45,7 @@ convention = "google"
 
 [tool.mypy]
 strict = true
+files = ["tests/e2e"]
 warn_unreachable = true
 enable_error_code = [
     "deprecated",
@@ -70,6 +64,6 @@ enable_error_code = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/e2e"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 filterwarnings = ["error"]
