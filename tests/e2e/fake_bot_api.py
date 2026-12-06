@@ -3,7 +3,8 @@
 It implements the methods tgvault calls and reproduces the behaviour the vault
 relies on: the 50 MB upload and 20 MiB getFile limits of api.telegram.org,
 absolute file paths of a ``--local`` server, ``pinned_message`` in getChat,
-HTTP Range downloads and Telegram's JSON error replies. It runs on its own
+HTTP Range downloads, Telegram's JSON error replies and the bare 400 that the
+nginx in front of it gives a multipart body without parts. It runs on its own
 event-loop thread, so tests can inspect it while the tgvault binary talks to it.
 A request whose client hangs up is dropped, so an upload cut short never
 becomes a message.
@@ -180,6 +181,8 @@ class FakeBotApi:
         method = request.match_info["method"]
         self.calls.append(method)
         form = await request.post()
+        if request.content_type == "multipart/form-data" and not form:
+            return web.Response(status=400)
         try:
             self._admit(request.match_info["token"], method, form)
             await self._gate(method)
