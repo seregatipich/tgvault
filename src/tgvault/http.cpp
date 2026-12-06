@@ -148,25 +148,31 @@ HttpReply post_form(const std::string& url, std::span<const HttpField> fields, c
   CURL* handle = thread_handle();
   ErrorBuffer error{};
   set_common(handle, url, timeout, stop, error);
-  const std::unique_ptr<curl_mime, MimeFree> mime(curl_mime_init(handle));
-  if (!mime) {
-    throw NetworkError("libcurl could not build a request");
-  }
-  for (const HttpField& field : fields) {
-    curl_mimepart* part = curl_mime_addpart(mime.get());
-    curl_mime_name(part, field.name.c_str());
-    curl_mime_data(part, field.value.data(), field.value.size());
-  }
+  std::unique_ptr<curl_mime, MimeFree> mime;
   Upload upload;
-  if (file != nullptr) {
-    upload.data = file->data;
-    curl_mimepart* part = curl_mime_addpart(mime.get());
-    curl_mime_name(part, file->field.c_str());
-    curl_mime_filename(part, file->file_name.c_str());
-    curl_mime_type(part, "application/octet-stream");
-    curl_mime_data_cb(part, static_cast<curl_off_t>(file->data.size()), read_upload, seek_upload, nullptr, &upload);
+  if (fields.empty() && file == nullptr) {
+    // api.telegram.org answers a multipart body without parts with a bare 400.
+    curl_easy_setopt(handle, CURLOPT_POSTFIELDS, "");
+  } else {
+    mime.reset(curl_mime_init(handle));
+    if (!mime) {
+      throw NetworkError("libcurl could not build a request");
+    }
+    for (const HttpField& field : fields) {
+      curl_mimepart* part = curl_mime_addpart(mime.get());
+      curl_mime_name(part, field.name.c_str());
+      curl_mime_data(part, field.value.data(), field.value.size());
+    }
+    if (file != nullptr) {
+      upload.data = file->data;
+      curl_mimepart* part = curl_mime_addpart(mime.get());
+      curl_mime_name(part, file->field.c_str());
+      curl_mime_filename(part, file->file_name.c_str());
+      curl_mime_type(part, "application/octet-stream");
+      curl_mime_data_cb(part, static_cast<curl_off_t>(file->data.size()), read_upload, seek_upload, nullptr, &upload);
+    }
+    curl_easy_setopt(handle, CURLOPT_MIMEPOST, mime.get());
   }
-  curl_easy_setopt(handle, CURLOPT_MIMEPOST, mime.get());
   // Without "Expect:" curl waits for "100 Continue" before sending a large body.
   const HeaderList headers(curl_slist_append(nullptr, "Expect:"));
   curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get());

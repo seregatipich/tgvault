@@ -55,7 +55,8 @@ struct HttpDownload {
 /// while it forwards the file to Telegram. curl_global_init must run before the first request.
 namespace http {
 
-/// POSTs multipart/form-data with `fields` and an optional `file`.
+/// POSTs `fields` and an optional `file` as multipart/form-data, or an empty form when there is
+/// neither: api.telegram.org refuses a multipart body without parts.
 HttpReply post_form(const std::string& url, std::span<const HttpField> fields, const HttpFile* file,
                     std::chrono::seconds timeout, std::stop_token stop);
 
