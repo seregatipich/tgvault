@@ -1,5 +1,7 @@
 # tgvault
 
+[![CI](https://github.com/seregatipich/tgvault/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/seregatipich/tgvault/actions/workflows/ci.yml)
+
 Быстрое шифрованное хранилище файлов в Telegram-чате с ботом. Консольная утилита на C++23:
 файлы режутся на куски по содержимому, одинаковые куски хранятся один раз, всё сжимается
 (zstd), шифруется (AES-256-GCM) и упаковывается в документы до 20 МиБ. Документы загружаются
@@ -219,7 +221,11 @@ export TGVAULT_PACK_SIZE=256M
 
 ## Разработка
 
+Кроме пакетов для сборки нужны Clang с санитайзерами, clang-tidy, clang-format и
+[uv](https://docs.astral.sh/uv/) для e2e-тестов на Python:
+
 ```sh
+sudo apt install clang libclang-rt-18-dev clang-tidy-18 clang-format-18
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev    # Clang, ASan+UBSan, все тесты
 cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan # ThreadSanitizer, юнит-тесты
 cmake --preset tidy && cmake --build --preset tidy                        # clang-tidy, предупреждения = ошибки
@@ -230,3 +236,7 @@ uv run ruff check && uv run ruff format --check && uv run mypy            # e2e-
 Юнит-тесты (GoogleTest) лежат в `tests/unit`, движок проверяется на фейковом чате в памяти.
 E2E-тесты (`tests/e2e`, pytest) гоняют собранный бинарник против фейкового Bot API с реальными
 лимитами Telegram; отдельно: `TGVAULT_BIN=build/release/tgvault uv run pytest`.
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) на каждый push запускает всё это:
+release-сборку с юнит- и e2e-тестами, ASan+UBSan, ThreadSanitizer, clang-tidy, clang-format,
+ruff и mypy.
