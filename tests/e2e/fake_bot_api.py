@@ -6,8 +6,8 @@ absolute file paths of a ``--local`` server, ``pinned_message`` in getChat,
 HTTP Range downloads, Telegram's JSON error replies and the bare 400 that the
 nginx in front of it gives a multipart body without parts. It runs on its own
 event-loop thread, so tests can inspect it while the tgvault binary talks to it.
-A request whose client hangs up is dropped, so an upload cut short never
-becomes a message.
+A request whose client hangs up is dropped: an upload cut short never becomes
+a message and leaves no file open.
 """
 
 from __future__ import annotations
@@ -22,13 +22,11 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from aiohttp import web
+from aiohttp import BodyPartReader, web
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from pathlib import Path
-
-    from multidict import MultiDictProxy
 
 TOKEN = "123456:TEST-token"
 CHAT_ID = 777
@@ -57,8 +55,9 @@ BOT_INFO = {"id": 4242, "is_bot": True, "first_name": "Vault", "username": "vaul
 )
 
 _RANGE = re.compile(r"bytes=(?P<first>\d+)-(?P<last>\d*)")
+_CHUNK = 1 << 16
 
-type Form = MultiDictProxy[Any]
+type Form = Mapping[str, Any]
 
 
 @dataclass
@@ -68,6 +67,14 @@ class FakeMessage:
     file_name: str
     caption: str | None
     date: int
+
+
+@dataclass(frozen=True)
+class Upload:
+    """A file sent in a request's form, read into memory."""
+
+    filename: str
+    content: bytes
 
 
 @dataclass(frozen=True)
@@ -118,6 +125,9 @@ class FakeBotApi:
         self.hanging: Counter[str] = Counter()
         self.range_requests = 0
         self.downloaded_bytes = 0
+        self.uploaded_bytes = 0
+        # Requests that ended without an answer: their client hung up, or they could not be read.
+        self.dropped = 0
         self.updates: list[dict[str, Any]] = []
         self.base_url = ""
         self._message_ids = itertools.count(1)
@@ -180,10 +190,10 @@ class FakeBotApi:
     async def _api(self, request: web.Request) -> web.Response:
         method = request.match_info["method"]
         self.calls.append(method)
-        form = await request.post()
-        if request.content_type == "multipart/form-data" and not form:
-            return web.Response(status=400)
         try:
+            form = await self._read_form(request)
+            if request.content_type == "multipart/form-data" and not form:
+                return web.Response(status=400)
             self._admit(request.match_info["token"], method, form)
             await self._gate(method)
             if method == "sendDocument":
@@ -196,11 +206,32 @@ class FakeBotApi:
             return self._handlers.get(method, _unknown_method)(form)
         except _ReplyError as reply:
             return reply.response
-        finally:
-            # aiohttp closes the uploaded files of the requests it answers, not of a dropped one.
-            for value in form.values():
-                if isinstance(value, web.FileField):
-                    value.file.close()
+        except BaseException:
+            self.dropped += 1
+            raise
+
+    async def _read_form(self, request: web.Request) -> Form:
+        """The request's fields, with each file read into memory as an ``Upload``.
+
+        ``request.post()`` would spool files to temporary files, and it leaves them open when the
+        client hangs up in the middle of a body, as tgvault does when a signal stops a transfer.
+        """
+        if request.content_type != "multipart/form-data":
+            return await request.post()
+        form: dict[str, Any] = {}
+        reader = await request.multipart()
+        while (part := await reader.next()) is not None:
+            if not isinstance(part, BodyPartReader) or part.name is None:
+                raise _ReplyError(_error(400, "Bad Request: unsupported form part"))
+            if part.filename is None:
+                form[part.name] = await part.text()
+                continue
+            content = bytearray()
+            while chunk := await part.read_chunk(_CHUNK):
+                content += chunk
+                self.uploaded_bytes += len(chunk)
+            form[part.name] = Upload(part.filename, bytes(content))
+        return form
 
     def _admit(self, token: str, method: str, form: Form) -> None:
         """Answer like Telegram does before a method runs: auth, injected faults, chat lookup."""
@@ -323,13 +354,12 @@ class FakeBotApi:
         field = reference
         if isinstance(reference, str) and reference.startswith("attach://"):
             field = form.get(reference.removeprefix("attach://"))
-        if not isinstance(field, web.FileField):
+        if not isinstance(field, Upload):
             raise _ReplyError(_error(400, "Bad Request: there is no document in the request"))
-        content = field.file.read()
         limit = LOCAL_UPLOAD_LIMIT if self.local_dir is not None else CLOUD_UPLOAD_LIMIT
-        if len(content) > limit:
+        if len(field.content) > limit:
             raise _ReplyError(_error(413, "Request Entity Too Large"))
-        return field.filename, content
+        return field.filename, field.content
 
     def _message(self, form: Form) -> FakeMessage:
         message = self.messages.get(int(form["message_id"]))
