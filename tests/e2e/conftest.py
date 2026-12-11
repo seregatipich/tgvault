@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARY = Path(os.environ.get("TGVAULT_BIN", ROOT / "build" / "release" / "tgvault"))
+# Absolute, so that a relative TGVAULT_BIN still works: the tests run tgvault in other directories.
+BINARY = Path(os.environ.get("TGVAULT_BIN", ROOT / "build" / "release" / "tgvault")).resolve()
 COMMAND_TIMEOUT = 600
 WAIT_TIMEOUT = 60
 LOCAL_SERVER_DIR = Path("/var/lib/telegram-bot-api")

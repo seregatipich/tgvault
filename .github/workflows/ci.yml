@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The README's package list for a release build; the Clang jobs add their tools to it.
+  BUILD_PACKAGES: >-
+    build-essential cmake ninja-build pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev
+    nlohmann-json3-dev libgtest-dev
+
+jobs:
+  lint:
+    name: clang-format, ruff, mypy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format-18
+      - name: clang-format
+        run: git ls-files -z '*.cpp' '*.hpp' | xargs -0 clang-format-18 --dry-run --Werror
+      - run: uv sync --locked
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: release
+            name: Release (GCC, LTO), unit + e2e
+            packages: ""
+          - preset: dev
+            name: ASan + UBSan (Clang), unit + e2e
+            packages: clang libclang-rt-18-dev
+          - preset: tsan
+            name: ThreadSanitizer (Clang), unit
+            packages: clang libclang-rt-18-dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install dependencies
+        run: |
+          # shellcheck disable=SC2086 # each list is meant to split into package names
+          sudo apt-get update && sudo apt-get install -y $BUILD_PACKAGES ${{ matrix.packages }}
+      - name: Leave room for the sanitizers' shadow memory
+        if: matrix.preset != 'release'
+        # Clang 18 sanitizers fail on the 32 random mmap bits that the runner's kernel uses.
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: uv sync --locked
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+
+  tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        run: |
+          # shellcheck disable=SC2086 # the list is meant to split into package names
+          sudo apt-get update && sudo apt-get install -y $BUILD_PACKAGES clang clang-tidy-18
+      - run: cmake --preset tidy
+      - run: cmake --build --preset tidy
