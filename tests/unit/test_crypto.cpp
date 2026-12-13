@@ -154,8 +154,17 @@ TEST(Seal, TwoSealsOfOnePlaintextDiffer) {
 TEST(Open, RejectsAFlippedBitInEveryPart) {
   const VaultKeys keys = test_keys();
   const Bytes sealed = sealed_by(keys, testing::random_bytes(64, 4));
-  const std::array<std::size_t, 6> positions{
-      0, kNonceSize - 1, kNonceSize, kNonceSize + 63, sealed.size() - kTagSize, sealed.size() - 1};
+  // Outer nonce, inner nonce, inner ciphertext, inner tag and outer tag.
+  const std::array<std::size_t, 10> positions{0,
+                                              kNonceSize - 1,
+                                              kNonceSize,
+                                              2 * kNonceSize - 1,
+                                              2 * kNonceSize,
+                                              2 * kNonceSize + 63,
+                                              sealed.size() - 2 * kTagSize,
+                                              sealed.size() - kTagSize - 1,
+                                              sealed.size() - kTagSize,
+                                              sealed.size() - 1};
   for (const std::size_t position : positions) {
     SCOPED_TRACE(position);
     Bytes damaged = sealed;

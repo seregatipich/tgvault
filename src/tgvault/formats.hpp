@@ -14,20 +14,24 @@
 
 namespace tgvault {
 
-/// The documents tgvault stores, all sealed with the vault's AES-256-GCM key:
+/// The documents tgvault stores. Every one is sealed with VaultKeys::seal(), the two-layer
+/// cascade, so `sealed(x)` below is nonce | ChaCha20-Poly1305(nonce | AES-256-GCM(x) | tag) | tag:
 ///
-///   pack    = "TGVP" 2 | blob | blob | ...
-///   blob    = nonce | AES-GCM(zstd(chunk) or chunk) | tag
-///             AAD = "TGVB" 2 | flags | raw size (u32 LE) | chunk id
-///   segment = "TGVI" 2 | sealed(payload of a catalog stream fragment)
-///             AAD = "TGVI" 2 | vault id | sequence number (u64 LE)
-///   root    = "TGVR" 2 | scrypt log2(N) | salt | sealed(payload of the root body)
+///   pack    = "TGVP" 3 | blob | blob | ...
+///   blob    = sealed(zstd(chunk) or chunk)
+///             AAD = "TGVB" 3 | flags | raw size (u32 LE) | chunk id
+///   segment = "TGVI" 3 | sealed(payload of a catalog stream fragment)
+///             AAD = "TGVI" 3 | vault id | sequence number (u64 LE)
+///   root    = "TGVR" 3 | scrypt log2(N) | salt | sealed(payload of the root body)
 ///             AAD = the 22-byte clear header
 ///   payload = 0 | data, or 1 | uvarint size | zstd(data)
 ///
-/// The AAD binds a blob to its chunk id and a segment to its vault and position, so a blob or
-/// segment moved, swapped or copied from another vault fails authentication.
-inline constexpr std::uint8_t kFormatVersion = 2;
+/// Blobs hold the files' content; segments and the root hold the catalog, which says what files
+/// there are and which chunks make each of them. Both layers authenticate the same AAD, which binds
+/// a blob to its chunk id and a segment to its vault and position, so a blob or segment moved,
+/// swapped or copied from another vault fails authentication. Version 2 had only the AES-256-GCM
+/// layer and is not readable.
+inline constexpr std::uint8_t kFormatVersion = 3;
 inline constexpr std::array<std::uint8_t, 5> kPackHeader{'T', 'G', 'V', 'P', kFormatVersion};
 inline constexpr std::string_view kRootFileName = "tgvault-root.bin";
 /// Largest plaintext fragment of the catalog stream per segment. zstd's worst case adds well

@@ -21,9 +21,10 @@ namespace {
 constexpr std::uint64_t kScryptR = 8;
 constexpr std::uint64_t kScryptP = 1;
 constexpr std::size_t kScryptBlockBytes = 128;
-constexpr std::string_view kEncInfo = "tgvault/2 enc";
-constexpr std::string_view kIdInfo = "tgvault/2 id";
-constexpr std::string_view kGearInfo = "tgvault/2 gear";
+constexpr std::string_view kAesInfo = "tgvault/3 aes-256-gcm";
+constexpr std::string_view kChachaInfo = "tgvault/3 chacha20-poly1305";
+constexpr std::string_view kIdInfo = "tgvault/3 id";
+constexpr std::string_view kGearInfo = "tgvault/3 gear";
 
 struct CipherCtxFree {
   void operator()(EVP_CIPHER_CTX* ctx) const noexcept { EVP_CIPHER_CTX_free(ctx); }
@@ -75,6 +76,61 @@ void hkdf_expand(const SecretKey& master, std::string_view info, MutableByteView
   }
 }
 
+/// Writes nonce | cipher(plaintext, aad) | tag into `sealed`, which must be exactly
+/// kLayerOverhead bytes longer than `plaintext`. `plaintext` may be the body part of `sealed`
+/// itself (sealed[kNonceSize, size - kTagSize)): the AEAD ciphers OpenSSL has encrypt in place.
+void seal_layer(const EVP_CIPHER* cipher, const SecretKey& key, ByteView plaintext, ByteView aad,
+                MutableByteView sealed) {
+  random_bytes(sealed.first(kNonceSize));
+  const CipherCtx ctx(EVP_CIPHER_CTX_new());
+  int written = 0;
+  if (!ctx || EVP_EncryptInit_ex2(ctx.get(), cipher, key.data(), sealed.data(), nullptr) != 1 ||
+      (!aad.empty() && EVP_EncryptUpdate(ctx.get(), nullptr, &written, aad.data(), int_size(aad.size())) != 1)) {
+    openssl_failure("start encrypting");
+  }
+  const MutableByteView body = sealed.subspan(kNonceSize, plaintext.size());
+  if (!plaintext.empty() &&
+      EVP_EncryptUpdate(ctx.get(), body.data(), &written, plaintext.data(), int_size(plaintext.size())) != 1) {
+    openssl_failure("encrypt");
+  }
+  int tail = 0;
+  if (EVP_EncryptFinal_ex(ctx.get(), body.data() + plaintext.size(), &tail) != 1 ||  // NOLINT(*-pointer-arithmetic)
+      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, static_cast<int>(kTagSize), sealed.last(kTagSize).data()) !=
+          1) {
+    openssl_failure("finish encrypting");
+  }
+}
+
+/// Authenticates and decrypts what seal_layer() wrote into `plaintext` (resized to fit).
+/// @return false when `sealed` is too short or fails authentication.
+bool open_layer(const EVP_CIPHER* cipher, const SecretKey& key, ByteView sealed, ByteView aad, Bytes& plaintext) {
+  if (sealed.size() < kLayerOverhead) {
+    return false;
+  }
+  const ByteView nonce = sealed.first(kNonceSize);
+  const ByteView body = sealed.subspan(kNonceSize, sealed.size() - kLayerOverhead);
+  const ByteView tag = sealed.last(kTagSize);
+  plaintext.resize(body.size());
+  const CipherCtx ctx(EVP_CIPHER_CTX_new());
+  int written = 0;
+  if (!ctx || EVP_DecryptInit_ex2(ctx.get(), cipher, key.data(), nonce.data(), nullptr) != 1 ||
+      (!aad.empty() && EVP_DecryptUpdate(ctx.get(), nullptr, &written, aad.data(), int_size(aad.size())) != 1)) {
+    openssl_failure("start decrypting");
+  }
+  if (!body.empty() &&
+      EVP_DecryptUpdate(ctx.get(), plaintext.data(), &written, body.data(), int_size(body.size())) != 1) {
+    openssl_failure("decrypt");
+  }
+  std::array<std::uint8_t, kTagSize> expected{};
+  std::copy(tag.begin(), tag.end(), expected.begin());
+  if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, static_cast<int>(kTagSize), expected.data()) != 1) {
+    openssl_failure("set the authentication tag");
+  }
+  int tail = 0;
+  // Both ciphers write nothing in the final step; it only checks the tag.
+  return EVP_DecryptFinal_ex(ctx.get(), MutableByteView(plaintext).subspan(plaintext.size()).data(), &tail) == 1;
+}
+
 }  // namespace
 
 std::size_t ChunkIdHash::operator()(const ChunkId& id) const noexcept {
@@ -108,7 +164,8 @@ VaultKeys::VaultKeys(std::string_view passphrase, const Salt& salt, std::uint8_t
                      master.data(), kKeySize) != 1) {
     openssl_failure("derive the key with scrypt");
   }
-  hkdf_expand(master, kEncInfo, MutableByteView(enc_.data(), kKeySize));
+  hkdf_expand(master, kAesInfo, MutableByteView(aes_.data(), kKeySize));
+  hkdf_expand(master, kChachaInfo, MutableByteView(chacha_.data(), kKeySize));
   hkdf_expand(master, kIdInfo, MutableByteView(id_.data(), kKeySize));
   std::array<std::uint8_t, sizeof(GearTable)> gear_bytes{};
   hkdf_expand(master, kGearInfo, gear_bytes);
@@ -140,54 +197,21 @@ ChunkId VaultKeys::chunk_id(ByteView plaintext) const {
 
 void VaultKeys::seal(ByteView plaintext, ByteView aad, Bytes& out) const {
   const std::size_t start = out.size();
-  out.resize(start + kNonceSize + plaintext.size() + kTagSize);
+  out.resize(start + kSealOverhead + plaintext.size());
   const MutableByteView sealed = MutableByteView(out).subspan(start);
-  random_bytes(sealed.first(kNonceSize));
-  const CipherCtx ctx(EVP_CIPHER_CTX_new());
-  int written = 0;
-  if (!ctx || EVP_EncryptInit_ex2(ctx.get(), EVP_aes_256_gcm(), enc_.data(), sealed.data(), nullptr) != 1 ||
-      (!aad.empty() && EVP_EncryptUpdate(ctx.get(), nullptr, &written, aad.data(), int_size(aad.size())) != 1)) {
-    openssl_failure("start AES-256-GCM encryption");
-  }
-  const MutableByteView body = sealed.subspan(kNonceSize, plaintext.size());
-  if (!plaintext.empty() &&
-      EVP_EncryptUpdate(ctx.get(), body.data(), &written, plaintext.data(), int_size(plaintext.size())) != 1) {
-    openssl_failure("encrypt with AES-256-GCM");
-  }
-  int tail = 0;
-  if (EVP_EncryptFinal_ex(ctx.get(), body.data() + plaintext.size(), &tail) != 1 ||  // NOLINT(*-pointer-arithmetic)
-      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(kTagSize), sealed.last(kTagSize).data()) !=
-          1) {
-    openssl_failure("finish AES-256-GCM encryption");
-  }
+  const MutableByteView inner = sealed.subspan(kNonceSize, kLayerOverhead + plaintext.size());
+  seal_layer(EVP_aes_256_gcm(), aes_, plaintext, aad, inner);
+  // `inner` is exactly the body of the outer layer, so it is encrypted in place.
+  seal_layer(EVP_chacha20_poly1305(), chacha_, inner, aad, sealed);
 }
 
 bool VaultKeys::open(ByteView sealed, ByteView aad, Bytes& plaintext) const {
   if (sealed.size() < kSealOverhead) {
     return false;
   }
-  const ByteView nonce = sealed.first(kNonceSize);
-  const ByteView body = sealed.subspan(kNonceSize, sealed.size() - kSealOverhead);
-  const ByteView tag = sealed.last(kTagSize);
-  plaintext.resize(body.size());
-  const CipherCtx ctx(EVP_CIPHER_CTX_new());
-  int written = 0;
-  if (!ctx || EVP_DecryptInit_ex2(ctx.get(), EVP_aes_256_gcm(), enc_.data(), nonce.data(), nullptr) != 1 ||
-      (!aad.empty() && EVP_DecryptUpdate(ctx.get(), nullptr, &written, aad.data(), int_size(aad.size())) != 1)) {
-    openssl_failure("start AES-256-GCM decryption");
-  }
-  if (!body.empty() &&
-      EVP_DecryptUpdate(ctx.get(), plaintext.data(), &written, body.data(), int_size(body.size())) != 1) {
-    openssl_failure("decrypt with AES-256-GCM");
-  }
-  std::array<std::uint8_t, kTagSize> expected{};
-  std::copy(tag.begin(), tag.end(), expected.begin());
-  if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(kTagSize), expected.data()) != 1) {
-    openssl_failure("set the AES-256-GCM tag");
-  }
-  int tail = 0;
-  // GCM writes nothing in the final step; it only checks the tag.
-  return EVP_DecryptFinal_ex(ctx.get(), MutableByteView(plaintext).subspan(plaintext.size()).data(), &tail) == 1;
+  Bytes inner;
+  return open_layer(EVP_chacha20_poly1305(), chacha_, sealed, aad, inner) &&
+         open_layer(EVP_aes_256_gcm(), aes_, inner, aad, plaintext);
 }
 
 }  // namespace tgvault

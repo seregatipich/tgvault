@@ -206,11 +206,11 @@ TEST(Create, RejectsAPackSizeBelowTheSmallestPack) {
   FakeTransport chat;
   EngineOptions options = engine_options();
   const std::uint64_t smallest = kPackHeader.size() + kSmallChunks.max_size + kSealOverhead;
-  ASSERT_EQ(smallest, 16417U);
+  ASSERT_EQ(smallest, 16445U);
   options.pack_size = smallest - 1;
 
   EXPECT_EQ(error_of<VaultError>([&] { Vault::create(chat, kPassphrase, create_options(), options, nullptr, {}); }),
-            "the pack size must be at least 16417 bytes for this vault");
+            "the pack size must be at least 16445 bytes for this vault");
   EXPECT_EQ(chat.calls(Call::kSend), 0U);
 
   options.pack_size = smallest;
@@ -221,10 +221,10 @@ TEST(Open, ChecksThePackSizeAgainstTheVaultsChunkParams) {
   FakeTransport chat;
   create_vault(chat);
   EngineOptions options = engine_options();
-  options.pack_size = 16416;
+  options.pack_size = 16444;
 
   EXPECT_EQ(error_of<VaultError>([&] { Vault::open(chat, kPassphrase, options, nullptr, {}); }),
-            "the pack size must be at least 16417 bytes for this vault");
+            "the pack size must be at least 16445 bytes for this vault");
 }
 
 TEST(Open, FailsInAChatWithoutPin) {
