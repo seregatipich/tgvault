@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <string>
 
 #include <tgvault/compress.hpp>
 #include <tgvault/errors.hpp>
@@ -146,6 +147,12 @@ Bytes open_blob(const VaultKeys& keys, const ChunkId& id, const BlobLoc& loc, By
 }
 
 RootHeader read_root_header(ByteView root) {
+  if (root.size() > kRootMagic.size() && std::equal(kRootMagic.begin(), kRootMagic.end() - 1, root.begin()) &&
+      root[kRootMagic.size() - 1] < kFormatVersion) {
+    throw IntegrityError("the pinned root is of tgvault format " + std::to_string(root[kRootMagic.size() - 1]) +
+                         ", which this version cannot read; get the files with tgvault 2.x and put them into a "
+                         "new vault (see the README)");
+  }
   if (root.size() < kRootHeaderSize + kSealOverhead ||
       !std::equal(kRootMagic.begin(), kRootMagic.end(), root.begin())) {
     throw IntegrityError("the pinned document is not a tgvault root of this version");

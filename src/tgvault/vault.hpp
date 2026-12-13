@@ -77,10 +77,10 @@ struct CommitChecks {
 /// An encrypted, deduplicated file store in one Telegram chat.
 ///
 /// Files are cut into content-defined chunks; every chunk not yet stored is compressed,
-/// sealed with AES-256-GCM and packed with others into documents of up to `pack_size`
-/// bytes, which several threads upload at once. The catalog of chunks and files lives in the
-/// pinned root document and in segment documents it references; every change is committed by
-/// editing the root in place. The object is not thread-safe; its operations use threads inside.
+/// sealed with the AES-256-GCM and ChaCha20-Poly1305 cascade (VaultKeys::seal) and packed with others into documents of
+/// up to `pack_size` bytes, which several threads upload at once. The catalog of chunks and files lives in the pinned
+/// root document and in segment documents it references; every change is committed by editing the root in place. The
+/// object is not thread-safe; its operations use threads inside.
 ///
 /// Every commit increments the root's generation, and a vault never goes back: a pinned root
 /// older than one already seen (by this object, or by this computer per the cache's root mark)

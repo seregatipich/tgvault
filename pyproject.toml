@@ -2,7 +2,7 @@
 # which drive the built binary against a fake Telegram Bot API: uv run pytest
 [project]
 name = "tgvault-e2e"
-version = "2.0.0"
+version = "3.0.0"
 description = "End-to-end tests of the tgvault CLI against a fake Telegram Bot API"
 authors = [
     { name = "seregatipich", email = "seregatipich@outlook.com" }

@@ -307,6 +307,14 @@ TEST(Root, HeaderRejectsAnotherFormatVersion) {
   EXPECT_EQ(error_of<IntegrityError>([&] { (void)read_root_header(root); }), kNotARoot);
 }
 
+TEST(Root, HeaderNamesAnOlderFormatVersion) {
+  Bytes root = seal_root(keys(), sample_root());
+  root[4] = kFormatVersion - 1;
+  EXPECT_EQ(error_of<IntegrityError>([&] { (void)read_root_header(root); }),
+            "the pinned root is of tgvault format 2, which this version cannot read; get the files with "
+            "tgvault 2.x and put them into a new vault (see the README)");
+}
+
 TEST(Root, HeaderRejectsATruncatedDocument) {
   const Bytes root = seal_root(keys(), sample_root());
   for (const std::size_t size :

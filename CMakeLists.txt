@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(tgvault VERSION 2.0.0 DESCRIPTION "Encrypted, deduplicated file storage in a Telegram chat" LANGUAGES CXX)
+project(tgvault VERSION 3.0.0 DESCRIPTION "Encrypted, deduplicated file storage in a Telegram chat" LANGUAGES CXX)
 
 # The code uses no C++ modules: skipping the dependency scan keeps builds lean and lets tools read
 # compile_commands.json before anything is built.
@@ -106,7 +106,8 @@ if(TGVAULT_BUILD_TESTS)
     get_filename_component(name ${source} NAME_WE)
     add_executable(${name} ${source})
     target_include_directories(${name} PRIVATE tests/unit)
-    target_link_libraries(${name} PRIVATE tgvault_core tgvault_flags GTest::gtest_main)
+    # OpenSSL lets test_cascade check the sealed format against an independent implementation.
+    target_link_libraries(${name} PRIVATE tgvault_core tgvault_flags OpenSSL::Crypto GTest::gtest_main)
     gtest_discover_tests(${name} DISCOVERY_TIMEOUT 120 PROPERTIES LABELS unit)
   endforeach()
 
